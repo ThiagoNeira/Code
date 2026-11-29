@@ -350,8 +350,11 @@ def active_learning_loop(make_model, X_list, y_list, oracles, costs, budget, bou
     Returns (model, X_list, y_list, history). history[i] is a dict for fit i:
       'spent' : cost spent so far,  'N' : points per level,  'rmse' : test RMSE (or None),
       plus the entries returned by `evaluate`,
-      'level', 'x', 'crit', 'x_best' : the acquisition chosen after that fit (absent for the
-      last fit); 'x_best' holds the per-level maximizers.
+      'level', 'x', 'crit', 'x_best' : the acquisition chosen after that fit; 'x_best' holds the
+      per-level maximizers. The last fit has them only if the loop stopped because x was already
+      in the design: that decision was not carried out, and is kept to show why the loop stopped.
+      When the budget is spent, they are absent. Either way, the acquisitions carried out are
+      the decisions in history[:-1].
     """
     if criterion not in ('alm', 'alc'):
         raise ValueError(f"criterion must be 'alm' or 'alc'; got {criterion!r}.")

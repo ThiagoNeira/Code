@@ -7,18 +7,27 @@ Run the R script first. It writes Data/<fn>/alm_<N1>_..._<NL>/:
   x_test.npy, yhigh_test.npy  fixed test set at the target level
   alm_settings.npy            [c_1, ..., c_L, budget, n_screen, n_starts, min_sep]
   rna_alm_history.npy         one row per RNAmf fit: rep, step, spent, N_1..N_L, level, x_1..x_d
-                              (level is 1-based and NaN on the last fit)
+                              (level is 1-based; the acquisitions carried out are the levels of
+                              every row but the last)
   rna_alm_mean.npy, rna_alm_sigma2.npy   test predictions, one row per history row
   rna_alm_time.npy            (n_rep,) seconds per replicate (all fits and acquisitions)
 
 Fairness: for every replicate the MF-RFF models start from RNAmf's initial design, check that the
 Python oracles reproduce R's outputs, and use the costs, budget and acquisition search read from
 alm_settings.npy (same budget rule, nested acquisition and repeated-point rule on both sides).
-Both methods are scored here with the functions of experiment.py: RMSE, Gaussian CRPS for RNAmf
-and sample-based CRPS for MF-RFF.
+Both methods are scored here with the same functions: RMSE of the mean; CRPS (Gaussian for RNAmf,
+from the samples for MF-RFF, unbiased estimator); and CRPS-G, the Gaussian CRPS of each model's
+mean and variance, so that both go through one estimator (for RNAmf, CRPS-G = CRPS). For MF-RFF the
+CRPS-G variance is var_epistemic against noise-free test outputs and the total var against noisy ones.
+
+Every method starts each replicate from the same design, so the methods are also compared per
+replicate against a reference (RNAmf if included, else the first method): wins, median and
+geometric-mean ratio (with a 95% bootstrap CI) and the Wilcoxon signed-rank p-value, at the
+initial design and at the budget.
 
 Outputs in <plot_dir>/<out_name>/ (default "alm"): alm_comparison.png (metric vs cost and metric
-at the budget) and alm_results.npz (per-fit curves and per-replicate summaries).
+at the budget), alm_paired.png (paired log10 ratio to the reference vs cost; only with two or
+more methods) and alm_results.npz (per-fit curves, per-replicate summaries, paired log ratios).
 
 The same driver also compares acquisition criteria for MF-RFF (criteria=('alm', 'alc'),
 include_rna=False): every criterion starts from the same initial designs, test set, costs, budget
@@ -38,10 +47,39 @@ import matplotlib.pyplot as plt
 
 from harness.utils import crps_ensemble, crps_gaussian
 from harness.experiment import _build_bayes, _load_level
-from scipy.stats import qmc
+from scipy.stats import qmc, wilcoxon
 
 from al.active_learning import active_learning_loop
 from paths import under_root
+
+METRICS = ('rmse', 'crps', 'crps_gauss')
+METRIC_LABELS = {'rmse': 'RMSE', 'crps': 'CRPS', 'crps_gauss': 'CRPS-G'}
+_TINY = 1e-300          # floor before taking log ratios
+
+
+def _paired_summary(ref, other, n_boot=2000, seed=0):
+    """
+    Paired comparison of one metric over replicates (lower is better). With
+    delta_r = log10(other_r / ref_r): wins = #{delta_r < 0}, the median ratio 10^median(delta),
+    the geometric-mean ratio 10^mean(delta) with a 95% bootstrap CI over replicates, and the
+    two-sided Wilcoxon signed-rank p-value on delta (nan with fewer than 2 replicates, 1 if
+    every delta is 0).
+    """
+    delta = np.log10(np.maximum(other, _TINY) / np.maximum(ref, _TINY))
+    n = delta.size
+    boot = np.random.default_rng(seed).choice(delta, size=(n_boot, n)).mean(axis=1)
+    if n < 2:
+        p = np.nan
+    elif np.all(delta == 0):
+        p = 1.0
+    else:
+        try:
+            p = float(wilcoxon(delta).pvalue)
+        except ValueError:
+            p = np.nan
+    return {'n': n, 'wins': int(np.sum(delta < 0)), 'median_ratio': 10 ** np.median(delta),
+            'gm_ratio': 10 ** delta.mean(), 'gm_ci': 10 ** np.percentile(boot, [2.5, 97.5]),
+            'p_wilcoxon': p}
 
 
 def _crps_samples(samples, y_true, chunk=100):
@@ -83,13 +121,17 @@ def _rna_replicate(data, rep, y_test):
     rows = np.flatnonzero(H[:, 0] == rep)
     if rows.size == 0:
         raise ValueError(f"Replicate {rep} not found in rna_alm_history.npy (R run incomplete?)")
-    lev = H[rows, 3 + L]
+    # Acquisitions carried out are the decisions of all fits but the last: the last row has
+    # level NaN (budget spent) or a decision that stopped the loop (x already in the design).
+    lev = H[rows[:-1], 3 + L]
+    crps = np.array([crps_gaussian(data["rna_alm_mean"][r], data["rna_alm_sigma2"][r], y_test)
+                     for r in rows])
     return {
         'spent': H[rows, 2],
         'rmse': np.array([_rmse(data["rna_alm_mean"][r], y_test) for r in rows]),
-        'crps': np.array([crps_gaussian(data["rna_alm_mean"][r], data["rna_alm_sigma2"][r], y_test)
-                          for r in rows]),
-        'levels': lev[~np.isnan(lev)].astype(int) - 1,          # 0-based, one per acquisition
+        'crps': crps,
+        'crps_gauss': crps,          # RNAmf's predictive is summarised as Gaussian: the same score
+        'levels': lev.astype(int) - 1,                          # 0-based, one per acquisition
         'N_final': H[rows[-1], 3:3 + L].astype(int),
         'time': float(data["rna_alm_time"][rep - 1]),
     }
@@ -142,8 +184,13 @@ def run_alm_experiment(d, N_list, oracles, model_names, data_dir, plot_dir,
           + ("" if noise_sd is None else f", noise sd {np.round(noise_sd, 4).tolist()}"))
 
     def evaluate(model):
-        mean, _, _, _, samples = model.predict(X_test, level=-1, return_samples=True)
-        return {'rmse': _rmse(mean, y_test), 'crps': float(_crps_samples(samples, y_obs))}
+        pred = model.predict(X_test, level='all', return_samples=True)[model.L - 1]
+        # Gaussian CRPS with the variance of what y_obs holds: the latent f (noise-free test
+        # outputs, like RNAmf's sig2) or a new observation (noisy test outputs).
+        var = pred['var_epistemic'] if noise_sd is None else pred['var']
+        return {'rmse': _rmse(pred['mean'], y_test),
+                'crps': float(_crps_samples(pred['samples'], y_obs)),
+                'crps_gauss': float(crps_gaussian(pred['mean'], var, y_obs))}
 
     runs = [(name, params, crit) for name, params in model_names.items() for crit in criteria]
     label = (lambda name, crit: name) if len(criteria) == 1 else (lambda name, crit: f"{name} ({crit.upper()})")
@@ -181,7 +228,10 @@ def run_alm_experiment(d, N_list, oracles, model_names, data_dir, plot_dir,
                 'spent': np.array([h['spent'] for h in hist]),
                 'rmse': np.array([h['rmse'] for h in hist]),
                 'crps': np.array([h['crps'] for h in hist]),
-                'levels': np.array([h['level'] for h in hist if 'level' in h], dtype=int),
+                'crps_gauss': np.array([h['crps_gauss'] for h in hist]),
+                # A fit follows every acquisition carried out, so these are the decisions of all
+                # fits but the last (the last may hold a decision that stopped the loop).
+                'levels': np.array([h['level'] for h in hist[:-1]], dtype=int),
                 'N_final': np.array([len(X) for X in X_fin]),
                 'time': time.perf_counter() - t0,
             })
@@ -189,63 +239,107 @@ def run_alm_experiment(d, N_list, oracles, model_names, data_dir, plot_dir,
         line = f"Replicate {rep}/{n_rep}"
         for m in methods:
             r = results[m][-1]
-            line += f" | {m}: RMSE {r['rmse'][-1]:.4g}, CRPS {r['crps'][-1]:.4g}, N {r['N_final'].tolist()}, {r['time']:.0f}s"
+            line += (f" | {m}: RMSE {r['rmse'][-1]:.4g}, CRPS {r['crps'][-1]:.4g}, "
+                     f"CRPS-G {r['crps_gauss'][-1]:.4g}, N {r['N_final'].tolist()}, {r['time']:.0f}s")
         print(line)
 
     # ---- Summaries on a common cost grid
     grid = np.linspace(0.0, budget, 401)
     curves = {m: {k: np.array([_on_grid(r['spent'], r[k], grid) for r in results[m]])
-                  for k in ('rmse', 'crps')} for m in methods}
-    final = {m: {k: np.array([r[k][-1] for r in results[m]]) for k in ('rmse', 'crps')} for m in methods}
+                  for k in METRICS} for m in methods}
+    initial = {m: {k: np.array([r[k][0] for r in results[m]]) for k in METRICS} for m in methods}
+    final = {m: {k: np.array([r[k][-1] for r in results[m]]) for k in METRICS} for m in methods}
     acq = {m: np.array([np.bincount(r['levels'], minlength=L) for r in results[m]]) for m in methods}
     times = {m: np.array([r['time'] for r in results[m]]) for m in methods}
 
     print(f"\nAt the budget ({budget:g}), median [IQR] over {n_rep} replicates:")
     for m in methods:
-        q = {k: np.percentile(final[m][k], [25, 50, 75]) for k in ('rmse', 'crps')}
-        print(f"  {m:18s} RMSE {q['rmse'][1]:.4g} [{q['rmse'][0]:.4g}, {q['rmse'][2]:.4g}] | "
-              f"CRPS {q['crps'][1]:.4g} [{q['crps'][0]:.4g}, {q['crps'][2]:.4g}] | "
-              f"acquisitions per level {np.round(acq[m].mean(axis=0), 1).tolist()} | "
+        q = {k: np.percentile(final[m][k], [25, 50, 75]) for k in METRICS}
+        print(f"  {m:18s} " + " | ".join(f"{METRIC_LABELS[k]} {q[k][1]:.4g} [{q[k][0]:.4g}, {q[k][2]:.4g}]"
+                                         for k in METRICS)
+              + f" | acquisitions per level {np.round(acq[m].mean(axis=0), 1).tolist()} | "
               f"time {times[m].mean():.1f}s per replicate")
 
-    # ---- Plot: median and IQR vs cost, and the metric at the budget
+    # ---- Paired comparison against the reference method (RNAmf, else the first method). Every
+    # method starts each replicate from the same design, so the comparison is made per replicate.
+    ref, others = methods[0], methods[1:]
+    paired = {}
+    if others:
+        print(f"\nPaired comparison against {ref}, per replicate: ratio = method / {ref} (< 1: method better)")
+        for m in others:
+            for k in METRICS:
+                for when, vals in (("initial", initial), ("budget", final)):
+                    s = _paired_summary(vals[ref][k], vals[m][k])
+                    paired[(m, k, when)] = s
+                    print(f"  {m:18s} {METRIC_LABELS[k]:7s} at the {when:7s}: better in {s['wins']}/{s['n']} | "
+                          f"median ratio {s['median_ratio']:.3g} | geometric-mean ratio {s['gm_ratio']:.3g} "
+                          f"[95% CI {s['gm_ci'][0]:.3g}, {s['gm_ci'][1]:.3g}] | Wilcoxon p {s['p_wilcoxon']:.3g}")
+        logratio = {m: {k: np.log10(np.maximum(curves[m][k], _TINY) / np.maximum(curves[ref][k], _TINY))
+                        for k in METRICS} for m in others}
+
+    # ---- Plot: median and IQR vs cost (top), and the metric at the budget (bottom)
     colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
-    fig, axes = plt.subplots(1, 4, figsize=(20, 4.5))
-    for j, (k, label) in enumerate((('rmse', 'RMSE'), ('crps', 'CRPS'))):
-        ax = axes[j]
+    fig, axes = plt.subplots(2, len(METRICS), figsize=(6.5 * len(METRICS), 9))
+    for j, k in enumerate(METRICS):
+        lab = METRIC_LABELS[k]
+        ax = axes[0, j]
         for c, m in zip(colors, methods):
             lo, med, hi = np.percentile(curves[m][k], [25, 50, 75], axis=0)
             ax.step(grid, med, where='post', color=c, lw=1.8, label=m)
             ax.fill_between(grid, lo, hi, step='post', color=c, alpha=0.2)
         ax.set_yscale('log')
         ax.set_xlabel('cost spent')
-        ax.set_ylabel(f'{label} (target level)')
-        ax.set_title(f'{label} vs cost: median and IQR over {n_rep} replicates')
+        ax.set_ylabel(f'{lab} (target level)')
+        ax.set_title(f'{lab} vs cost: median and IQR over {n_rep} replicates')
         ax.legend(fontsize=8)
 
-        ax = axes[2 + j]
+        ax = axes[1, j]
         ax.boxplot([final[m][k] for m in methods])
         ax.set_xticks(range(1, len(methods) + 1), methods)
         ax.set_yscale('log')
-        ax.set_ylabel(label)
-        ax.set_title(f'{label} at the budget ({budget:g})')
+        ax.set_ylabel(lab)
+        ax.set_title(f'{lab} at the budget ({budget:g})')
     fig.tight_layout()
     fig_path = os.path.join(out_dir, "alm_comparison.png")
     fig.savefig(fig_path, dpi=150)
     plt.close(fig)
+    saved = [fig_path]
+
+    # ---- Plot: paired log10 ratio vs cost (median and IQR over replicates; below 0 = better than ref)
+    if others:
+        fig, axes = plt.subplots(1, len(METRICS), figsize=(6.5 * len(METRICS), 4.5), squeeze=False)
+        for j, k in enumerate(METRICS):
+            ax = axes[0, j]
+            for c, m in zip(colors[1:] + colors[:1], others):
+                lo, med, hi = np.percentile(logratio[m][k], [25, 50, 75], axis=0)
+                ax.step(grid, med, where='post', color=c, lw=1.8, label=m)
+                ax.fill_between(grid, lo, hi, step='post', color=c, alpha=0.2)
+            ax.axhline(0.0, color='k', lw=0.8)
+            ax.set_xlabel('cost spent')
+            ax.set_ylabel(f'log10({METRIC_LABELS[k]} / {METRIC_LABELS[k]} of {ref})')
+            ax.set_title(f'{METRIC_LABELS[k]}: paired ratio to {ref}, median and IQR')
+            ax.legend(fontsize=8)
+        fig.tight_layout()
+        paired_path = os.path.join(out_dir, "alm_paired.png")
+        fig.savefig(paired_path, dpi=150)
+        plt.close(fig)
+        saved.append(paired_path)
 
     # ---- Raw results
     npz = {'grid': grid, 'costs': costs, 'budget': budget, 'methods': np.array(methods)}
     for m in methods:
-        for k in ('rmse', 'crps'):
+        for k in METRICS:
             npz[f"{m}_{k}_on_grid"] = curves[m][k]
             npz[f"{m}_{k}_final"] = final[m][k]
         npz[f"{m}_acquisitions"] = acq[m]
         npz[f"{m}_time"] = times[m]
         for rep, r in enumerate(results[m], start=1):
-            for k in ('spent', 'rmse', 'crps', 'levels'):
+            for k in ('spent', *METRICS, 'levels'):
                 npz[f"{m}_rep{rep}_{k}"] = r[k]
+    for m in others:
+        for k in METRICS:
+            npz[f"{m}_vs_{ref}_{k}_logratio_on_grid"] = logratio[m][k]
     npz_path = os.path.join(out_dir, "alm_results.npz")
     np.savez(npz_path, **npz)
-    print(f"Saved {fig_path}\nSaved {npz_path}")
+    print("\n".join(f"Saved {p}" for p in saved + [npz_path]))
     return results

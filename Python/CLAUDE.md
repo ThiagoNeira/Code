@@ -395,7 +395,7 @@ Each iteration:
    - `spent += c_k` for each level actually evaluated.
    - If no level was added, the loop prints a message and stops, since refitting would repeat the same decision forever.
    - With `allow_repeats=True` (noisy oracles), x is evaluated again.
-6. **Repeat.** The initial design is free. `history` has one record per fit; the last record has no `level`.
+6. **Repeat.** The initial design is free. `history` has one record per fit. The last record has no `level` when the budget is spent; when the loop stopped on a repeated point, it holds that decision, which was not carried out. The acquisitions carried out are the decisions in `history[:-1]`, which is how `alm_experiment` counts them.
 
 Notes:
 - Affordability is tested with the full C_l, but the charge can be smaller, because lower levels that already hold x are free. So `spent` may not land exactly on the budget.
@@ -543,7 +543,7 @@ Further notes:
 - **Plots** (`plotting.plot_boxplot`) are saved under `Python/<plot_dir>/` (`paths.under_root`), whatever the CWD: `rmse_boxplot_high_…`, `r2_boxplot_high_…`, `crps_boxplot_high_…`, `coverage_boxplot_high_…` (with a 0.95 reference line) and `timing_…`. Filenames carry the kernel, N (the target size), the number of replicates, and a leftover `criterion=nlpd` tag.
 - **`utils.py`:**
   - `timer` is a context manager that stores the elapsed seconds.
-  - `crps_ensemble` computes E|X − y| − ½E|X − X′| over all sample pairs; its memory scales as n_test·S².
+  - `crps_ensemble` computes E|X − y| − ½E|X − X′|, with the pairwise term averaged over the S(S − 1) distinct pairs, so it is unbiased. Until Nov 2026 it averaged over all S² pairs, zero diagonal included, which overstated the CRPS by about E|X − X′|/(2S) (under 1% at S = 250); MF-RFF CRPS values saved before then are slightly high. Its memory scales as n_test·S².
   - `crps_gaussian` is the closed form, with the variance floored at 1e-12.
   - `directory_build` is legacy and unused.
 - **Data layout.** The current R output uses the stacked layout:
@@ -598,14 +598,26 @@ Test functions, low → high fidelity. These are the R definitions; `harness/tes
      - `make_model = _build_bayes(name, params, d, seed=rep, …)`, with `linear` taken from a name ending in `_l` unless given;
      - `seed=rep`;
      - a fixed ALC reference set: an LHS of `n_ref_per_dim·d` points with seed 0, the same for every replicate and criterion;
-     - `evaluate` = the target-level RMSE against the noise-free test outputs, plus the sample CRPS (in chunks of 100) against `yhigh_test_noisy` when present.
+     - `evaluate`, one `predict(level='all', return_samples=True)` per fit, giving three metrics (`METRICS`):
+       - `rmse`: the target-level RMSE against the noise-free test outputs;
+       - `crps`: the sample CRPS (in chunks of 100) against `yhigh_test_noisy` when present, else the noise-free outputs;
+       - `crps_gauss` ("CRPS-G"): `crps_gaussian` of the predictive mean and a variance, against the same outputs. The variance is `var_epistemic` for noise-free test outputs (like RNAmf's `sig2`) and the total `var` for noisy ones. It puts both models through one estimator.
 - **Noisy folders** (those with `noise_sd.npy`): the oracles return f_l(x) + σ_l ε, with ε from `default_rng([rep, 1])`. The generator is recreated for each run, so every criterion sees the same noise stream.
-- **RNAmf curves** come from the R history, with Gaussian CRPS against the noise-free test outputs.
+- **RNAmf curves** come from the R history, with Gaussian CRPS against the noise-free test outputs. For RNAmf, `crps_gauss` is the same number as `crps`.
+- **Paired comparison.** Every method starts each replicate from the same design, so `_paired_summary` compares each method with a reference per replicate: RNAmf if included, else the first method (ALM in the ALC drivers).
+  - With Δ_r = log10(metric_method / metric_ref), it reports wins (#Δ_r < 0), the median ratio 10^median(Δ), the geometric-mean ratio 10^mean(Δ) with a 95% bootstrap CI (2000 resamples, seed 0), and the Wilcoxon signed-rank p-value on Δ.
+  - It is printed for every metric at the initial design and at the budget.
+  - Pairing reduces the standard error a lot at the initial design (shared design, correlation 0.6–0.8) but hardly at the budget, where the acquired points differ. More replicates are what adds power there.
 - **Output** goes to `<plot_dir>/<out_name>/`:
-  - `alm_comparison.png`: RMSE and CRPS vs. cost as median and IQR step curves on a 401-point cost grid, plus boxplots at the budget, all on a log scale.
-  - `alm_results.npz`: `grid`, `costs`, `budget`, `methods`, `<m>_{rmse,crps}_on_grid`, `<m>_{rmse,crps}_final`, `<m>_acquisitions`, `<m>_time` and `<m>_rep<r>_{spent,rmse,crps,levels}`.
+  - `alm_comparison.png`: 2 × 3 panels. Top: RMSE, CRPS and CRPS-G vs. cost as median and IQR step curves on a 401-point cost grid. Bottom: boxplots at the budget. All on a log scale.
+  - `alm_paired.png` (only with two or more methods): the paired log10 ratio to the reference vs. cost, median and IQR, one panel per metric; below 0 means better than the reference.
+  - `alm_results.npz`: `grid`, `costs`, `budget`, `methods`, `<m>_<metric>_on_grid`, `<m>_<metric>_final`, `<m>_acquisitions`, `<m>_time`, `<m>_rep<r>_{spent,rmse,crps,crps_gauss,levels}` and `<m>_vs_<ref>_<metric>_logratio_on_grid`. Results saved before Nov 2026 lack the `crps_gauss` and `logratio` keys.
   - Method names are the model name when there is one criterion, and `"<name> (ALM)"` / `"<name> (ALC)"` when there are several.
-  - The console prints the median [IQR] at the budget, the mean number of acquisitions per level, and the time per replicate.
+  - The console prints the median [IQR] at the budget, the mean number of acquisitions per level, the time per replicate, and the paired comparison.
+- **Generic-box sensitivity run.** `python -m al_experiments.alm_<fn> --generic` adds `MF_RFF_Bayes_nl_generic` (`models_generic` in the driver) and writes to `plots/<fn>/alm_generic/` instead of `alm/`.
+  - It is the hand-set model with `eta_bounds=None` and `eta_bounds_f=None`, which select the built-in d-scaled boxes, log10 η_x ∈ (−2 − log10 d, log10 5000 − log10 d) and log10 η_f ∈ (−2, log10 500). Passing `None` explicitly matters: the constructor's own defaults are the fixed boxes (−3.5, 0.8) and (−2.5, 0.3).
+  - It checks how much MF-RFF depends on boxes chosen with knowledge of the test function; RNAmf derives its bounds from the design.
+  - `models_generic` is separate from `models_to_run`, so the ALC drivers, which import `models_to_run`, are unaffected.
 
 | Driver | Data | Criteria | RNAmf | Acquisition | Replicates | Output |
 |---|---|---|---|---|---|---|
@@ -636,7 +648,7 @@ Test functions, low → high fidelity. These are the R definitions; `harness/tes
   - `X{l}.npy`, `y{l}.npy`: the initial nested designs.
   - `x_test.npy`, `yhigh_test.npy`: one fixed test set.
   - `alm_settings.npy`: the AL settings.
-  - `rna_alm_history.npy`: one row per RNAmf fit, `rep, step, spent, N_1..N_L, level (1-based, NaN on the last fit), x_1..x_d`.
+  - `rna_alm_history.npy`: one row per RNAmf fit, `rep, step, spent, N_1..N_L, level (1-based, NaN on the last fit unless the loop stopped on a repeated point), x_1..x_d`. The acquisitions carried out are the levels of every row but the last.
   - `rna_alm_mean.npy` / `rna_alm_sigma2.npy`: test predictions, one row per history row.
   - `rna_alm_time.npy`.
   - Their `alm_select()` mirrors Python's (§2.8).

@@ -56,9 +56,12 @@ def crps_ensemble(predictions, y_true):
     # Term 1: Mean absolute error between each sample and the true observation
     term1 = np.mean(np.abs(predictions - y_true[:, None]), axis=1)
     
-    # Term 2: Mean absolute difference between all pairs of samples
+    # Term 2: Mean absolute difference between distinct pairs of samples. Dividing by S(S-1)
+    # skips the S zero diagonal terms, so the estimate is unbiased (averaging over all S^2 pairs
+    # would overstate the CRPS by about E|X - X'| / (2S)).
+    S = predictions.shape[1]
     abs_diff = np.abs(predictions[:, :, None] - predictions[:, None, :])
-    term2 = np.mean(abs_diff, axis=(1, 2))
+    term2 = abs_diff.sum(axis=(1, 2)) / (S * (S - 1))
     
     crps_per_point = term1 - 0.5 * term2
     return np.mean(crps_per_point)
