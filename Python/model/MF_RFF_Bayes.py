@@ -184,6 +184,8 @@ class MF_RFF_bayes:
                  freq_method='sobol',
                  n_screen=5,
                  local_frac=1.0,
+                 m_min=None,
+                 n_jobs=-1,
                  verbose=True):
 
         self.d = int(d)
@@ -204,6 +206,13 @@ class MF_RFF_bayes:
         self.freq_method = freq_method
         self.n_screen = int(n_screen)
         self.local_frac = float(local_frac)
+        # Floor on the number of frequencies m_l per level (None: no floor, the formula of
+        # _resolve_m alone). Scalar or L values; validated in fit, where L is known.
+        self.m_min_init = m_min
+        # Workers for the threaded per-trajectory loops of non-linear levels (fit and predict).
+        self.n_jobs = int(n_jobs)
+        if self.n_jobs == 0:
+            raise ValueError("n_jobs must be a nonzero int (joblib convention; -1 = all cores).")
         self.verbose = bool(verbose)
 
         # Hyperpriors: prior variance tau for linear scaling rho, and NIG shape/rate (a_l, b_l)
@@ -522,7 +531,7 @@ class MF_RFF_bayes:
                 ]
 
                 with threadpool_limits(limits=1, user_api='blas'):
-                    results = Parallel(n_jobs=-1, backend="threading")(
+                    results = Parallel(n_jobs=self.n_jobs, backend="threading")(
                         delayed(self._fit_single_trajectory_nl)(
                             lvl, Z_prev_at_Xl[:, [s]], proj_x_l, y_l, a_l_N, traj_seeds[s]
                         )
@@ -632,8 +641,21 @@ class MF_RFF_bayes:
         self.seed_fit = all_seeds[2 * self.L]
         self.seed_pred = all_seeds[2 * self.L + 1]
 
-        self.m = [self._resolve_m(self.N[lvl],f_mults[lvl]) for lvl in range(self.L)]
+        m_min_list = _broadcast_per_level(self.m_min_init, self.L, "m_min")
+        for lvl, mm in enumerate(m_min_list):
+            if mm is not None and (isinstance(mm, bool) or not float(mm).is_integer() or mm < 2):
+                raise ValueError(f"m_min at level {lvl} must be None or an int >= 2; got {mm!r}.")
+        self.m = [max(self._resolve_m(self.N[lvl], f_mults[lvl]),
+                      0 if m_min_list[lvl] is None else int(m_min_list[lvl]))
+                  for lvl in range(self.L)]
         self.p = [2 * m_l for m_l in self.m]
+        # The model is meant for the dual regime (p > N) only; the primal path is legacy.
+        for lvl in range(self.L):
+            if self.p[lvl] <= self.N[lvl]:
+                warnings.warn(
+                    f"Level {lvl} has p={self.p[lvl]} <= N={self.N[lvl]}, so the legacy primal solver "
+                    f"will run. The model is meant for p > N only: raise feature_mults or m_min."
+                )
         if self.verbose:
             p_str = ", ".join(f"p_{lvl}={self.p[lvl]}" for lvl in range(self.L))
             print(f"MF_RFF_bayes (L={self.L}): {p_str}")
@@ -783,7 +805,7 @@ class MF_RFF_bayes:
                         H_mat[:, s] = leverage_bayes(psi_star_s, L_list[s], None, Sigma_inv_l)
 
                 with threadpool_limits(limits=1, user_api='blas'):
-                    Parallel(n_jobs=-1, backend="threading")(
+                    Parallel(n_jobs=self.n_jobs, backend="threading")(
                         delayed(_predict_traj)(s) for s in range(S)
                     )
 
@@ -905,6 +927,82 @@ class MF_RFF_bayes:
             Z_list.append(Z)
             dZ_list.append(dZ)
         return Z_list, dZ_list
+
+    def trajectory_moments_grad(self, X, level=-1):
+        """
+        Everything an acquisition function needs at `level`, with exact x-gradients, in one pass:
+        the coupled draws of every level up to `level` (as latent_draws_grad) and, at `level`,
+        each trajectory's conditional posterior of the latent f_level (as predict uses it).
+
+        Given trajectory s (its lower-level path), f_level(x) is Student-t with nu = N_level + 2a
+        degrees of freedom, location mu_s(x) (centered) and variance c_s H_s(x). So predict's
+            mean          = mean_s mu_s + y_mean,
+            var_epistemic = Var_s(mu_s) + mean_s(c_s H_s).
+        Level 0 has one closed-form posterior: a single component (S' = 1).
+
+        X     : (n, d) inputs.
+        level : target level (negative values count from the top).
+        Returns a dict:
+          'Z', 'dZ'   : lists over k = 0..level of the centered, noise-free coupled draws of f_k,
+                        (n, S), and their gradients, (n, S, d).
+          'mu', 'dmu' : per-trajectory conditional means at `level` (centered), (n, S'), (n, S', d).
+          'H', 'dH'   : per-trajectory leverages at `level`, (n, S'), (n, S', d).
+          'c'         : (S',) posterior means of sigma^2, Q_s / (N_level + 2a - 2).
+          'nu'        : N_level + 2a, the Student-t degrees of freedom of each component.
+          'y_mean'    : the output centering of `level`.
+          'level'     : the 0-based level.
+        S' = S at levels >= 1 and 1 at level 0.
+        """
+        X, target = self._check_query(X, level, "trajectory_moments_grad")
+        Z, dZ = self._level0_draws_grad(X)
+        Z_list, dZ_list = [Z], [dZ]
+        if target == 0:
+            mu, dmu, H, dH = self._level0_moments_grad(X)
+            c = np.array([self.Q0 / (self.N[0] + 2.0 * self.a_prior - 2.0)])
+        else:
+            for lvl in range(1, target + 1):
+                Z, dZ, mu, dmu, H, dH = self._level_draws_grad(lvl, X, Z, dZ, need_var=lvl == target)
+                Z_list.append(Z)
+                dZ_list.append(dZ)
+            c = self.Q[target] / (self.N[target] + 2.0 * self.a_prior - 2.0)
+        return {
+            'Z': Z_list, 'dZ': dZ_list,
+            'mu': mu, 'dmu': dmu, 'H': H, 'dH': dH, 'c': c,
+            'nu': self.N[target] + 2.0 * self.a_prior,
+            'y_mean': self.y_mean[target],
+            'level': target,
+        }
+
+    def mean_var_grad(self, X, level=-1):
+        """
+        Predictive mean and epistemic variance Var[f_level(x)] (predict's 'mean' and
+        'var_epistemic') with their exact x-gradients, from trajectory_moments_grad.
+        The variance and its gradient use the same formulas as epistemic_var_grad.
+
+        Returns (mean, var, dmean, dvar) of shapes (n,), (n,), (n, d), (n, d).
+        """
+        mo = self.trajectory_moments_grad(X, level)
+        mu, dmu, H, dH, c = mo['mu'], mo['dmu'], mo['H'], mo['dH'], mo['c']
+        S = mu.shape[1]
+        mean = np.mean(mu, axis=1) + mo['y_mean']
+        dmean = np.mean(dmu, axis=1)
+        var = np.var(mu, axis=1) + np.mean(H * c[None, :], axis=1)
+        dev = mu - np.mean(mu, axis=1, keepdims=True)
+        dvar = (2.0 / S) * np.einsum('ns,nsd->nd', dev, dmu) + np.einsum('nsd,s->nd', dH, c) / S
+        return mean, var, dmean, dvar
+
+    def _level0_moments_grad(self, X):
+        """
+        Level-0 posterior mean mu = phi_0 beta0_hat (centered) and leverage h_0, with gradients,
+        shaped as one trajectory: mu, H (n, 1) and dmu, dH (n, 1, d).
+        """
+        om0 = self.omega[0]
+        phi0 = phi(X, om0)                                                 # (n, p_0)
+        mu = phi0 @ self.beta0_hat                                         # (n, 1)
+        dmu = phi_vjp(phi0, np.broadcast_to(self.beta0_hat.T, phi0.shape)) @ om0   # (n, d)
+        h0, R0 = kinv_psi(phi0, self.L0, self.phi0_train, self.Sigma_inv[0])
+        dh0 = 2.0 * (phi_vjp(phi0, R0) @ om0)                              # (n, d)
+        return mu, dmu[:, None, :], h0[:, None], dh0[:, None, :]
 
     def _check_query(self, X, level, caller):
         """Validates query inputs and a level index; returns (X as (n, d), 0-based level)."""
