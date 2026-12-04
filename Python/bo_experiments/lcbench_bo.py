@@ -30,7 +30,9 @@ Each (dataset, replicate, arm) job is saved to Data/lcbench/bo/<out>/<dataset>_r
 skipped when it exists, so a stopped run resumes. Model arms also record the pool-wide
 recommendation (best predicted final error over all configurations, as MFKG assumes) as
 'regret_pool', a diagnostic. The summary prints the regret at half the budget and at the budget (median over datasets of the mean over replicates), per dataset group, and paired
-Wilcoxon tests across datasets.
+two-sided Wilcoxon tests across datasets. For all datasets together it also prints the stage P gate:
+rff_mf_ei and rff_mfkg vs gp_ei at the budget, one-sided Wilcoxon (lower regret), Holm-corrected over
+the two tests, alpha 0.05; the gate passes if either arm passes.
 
     python -m bo_experiments.lcbench_bo [--reps 10] [--workers 8] [--arms ...] [--datasets ...]
                                        [--out NAME] [--pilot] [--summary]
@@ -60,6 +62,7 @@ PAIRS = [('rff_mf_ei', 'gp_ei'), ('rff_mfkg', 'gp_ei'), ('rff_mfkg', 'gp_mfkg'),
          ('gp_mfkg', 'gp_ei'), ('rff_mf_ei', 'rff_l1'), ('rff_l1', 'gp_ei'), ('rff_mf_ei', 'random'),
          ('rff_mf_ei', 'hb4'), ('rff_mf_ei', 'bohb'), ('rff_mf_ei', 'dehb'), ('rff_mfkg', 'bohb'), ('rff_mfkg', 'dehb'),
          ('gp_ei', 'bohb'), ('gp_ei', 'dehb')]
+GATE_ARMS, GATE_REF, GATE_ALPHA = ('rff_mf_ei', 'rff_mfkg'), 'gp_ei', 0.05   # stage P gate (bo/CLAUDE.md)
 
 
 def design(ds_idx, rep, n):
@@ -191,6 +194,57 @@ def summarize(results, groups):
                 p = wilcoxon(diff).pvalue if ok.sum() >= 6 and np.any(diff != 0) else np.nan
                 cells.append(f"{cut}: {int(np.sum(diff > 0)):2d}/{ok.sum():2d} (ties {int(np.sum(diff == 0))}) p={p:5.3f}")
             print(f"    {a + ' vs ' + b:18s} " + "   ".join(cells))
+        if gname == 'all':
+            print_gate(M, tab, members)
+
+
+def holm(p):
+    """Holm-adjusted p-values (step-down, monotone); NaN p-values count as 1 in the ordering and stay NaN."""
+    p = np.asarray(p, float)
+    q = np.where(np.isfinite(p), p, 1.0)
+    order = np.argsort(q, kind='stable')
+    adj, run = np.empty_like(q), 0.0
+    for k, i in enumerate(order):
+        run = max(run, min(1.0, (len(q) - k) * q[i]))
+        adj[i] = run
+    return np.where(np.isfinite(p), adj, np.nan)
+
+
+def gate_tests(M, tab, members, primary=GATE_ARMS, ref=GATE_REF, cut='budget'):
+    """
+    The stage P gate (bo/CLAUDE.md): for each primary arm, a paired one-sided Wilcoxon test over datasets
+    that its mean-over-replicates regret at `cut` is lower than the reference arm's, Holm-corrected over
+    the primary arms. Returns {arm: (wins, n, p_one_sided, p_holm)}; p is NaN with fewer than 6 usable
+    datasets or no non-zero difference.
+    """
+    out = {}
+    for a in primary:
+        both = [n for n in members if (a, n) in tab and (ref, n) in tab]
+        va = np.array([M[(cut, a, n)][0] for n in both])
+        vr = np.array([M[(cut, ref, n)][0] for n in both])
+        ok = np.isfinite(va) & np.isfinite(vr)
+        d = va[ok] - vr[ok]                                   # negative: the primary arm is better
+        p = (wilcoxon(d, alternative='less').pvalue if ok.sum() >= 6 and np.any(d != 0) else np.nan)
+        out[a] = [int(np.sum(d < 0)), int(ok.sum()), p]
+    for a, q in zip(out, holm([v[2] for v in out.values()])):
+        out[a].append(q)
+    return {a: tuple(v) for a, v in out.items()}
+
+
+def print_gate(M, tab, members, alpha=GATE_ALPHA):
+    res = gate_tests(M, tab, members)
+    if not res:
+        return
+    print(f"  stage P gate: {' / '.join(res)} vs {GATE_REF}, regret at the budget; one-sided Wilcoxon "
+          f"(H1: lower regret), Holm over {len(res)} tests, alpha {alpha}")
+    for a, (w, n, p, q) in res.items():
+        verdict = 'PASS' if np.isfinite(q) and q < alpha else ('n/a' if not np.isfinite(q) else 'fail')
+        print(f"    {a:10s} better on {w:2d}/{n:2d}   p one-sided={p:6.4f}   p Holm={q:6.4f}   {verdict}")
+    passed = [a for a, v in res.items() if np.isfinite(v[3]) and v[3] < alpha]
+    if not any(np.isfinite(v[3]) for v in res.values()):
+        print("    gate: not testable (needs at least 6 datasets with a non-zero difference)")
+    else:
+        print(f"    gate: {'PASSED by ' + ', '.join(passed) if passed else 'not passed'}")
 
 
 def load_results(out_dir):
