@@ -19,7 +19,7 @@ conda activate "$ENV"
 pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
 pip install botorch==0.18.1
 pip install --no-deps dehb==0.1.2                       # DEHB pins numpy<2; it runs fine on numpy 2
-pip install ConfigSpace==1.2.2 loguru==0.8.0 dask distributed
+pip install ConfigSpace==1.2.2 loguru==0.8.0 dask distributed pyarrow   # pyarrow: DEHB's history files (unused in replay)
 
 python - <<'EOF'
 import numpy, scipy, torch, botorch, dehb, ConfigSpace, joblib, threadpoolctl

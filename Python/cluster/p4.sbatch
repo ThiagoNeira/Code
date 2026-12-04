@@ -2,13 +2,14 @@
 # Stage P4 on Unity: 35 datasets x 10 replicates = 350 array tasks, each running the 10 arms of one
 # (dataset, replicate) pair on one core (cluster/p4_task.py). Submit from the Python/ folder:
 #     sbatch cluster/p4.sbatch
+# cpu-preempt jobs can be stopped only after 2 h of run time, so with a 2 h limit they run to the end.
 # Resubmitting is safe: finished arms are skipped. To rerun only some tasks: sbatch --array=3,17,40-45 cluster/p4.sbatch
 #SBATCH --job-name=p4
 #SBATCH --account=pi_lulukang_umass_edu
-#SBATCH --partition=cpu
+#SBATCH --partition=cpu,cpu-preempt
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=4G
-#SBATCH --time=04:00:00
+#SBATCH --time=02:00:00
 #SBATCH --array=0-349
 #SBATCH --output=logs/p4_%A_%a.out
 
