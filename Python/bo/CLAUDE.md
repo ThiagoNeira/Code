@@ -53,12 +53,117 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
     - **Levels:** L = 2 with epochs {5, 51} is the primary setup; L = 3 with {5, 17, 51} is a variant. P2 decides which one P4 uses.
     - **Datasets:** all 35. They are split in advance by the best-10% Spearman at e = 5: the *informative* group (≥ 0.3, 18 datasets) and the *uninformative* group (17; segment, vehicle and Amazon_employee_access sit just below, at 0.28–0.29). Results are reported for both groups. The groups are stored in `Data/lcbench/fidelity.json`.
 - **P2, surrogate test:** as B2, on LCBench. Compare MF-RFF (non-linear and linear links), `SingleTaskMultiFidelityGP` and a target-only `SingleTaskGP`. Fit them on many random subsets and measure accuracy and calibration at epoch 50 on held-out configurations, especially the best ones. This picks the MF-RFF link for P4.
-- **P3, replay code (former C1):**
-  - a finite-pool mode in the acquisition optimizer, so only the 2000 configurations can be chosen;
-  - a replay harness that looks up levels 0..l from the stored curves and charges the cost of level l;
-  - the GP arms (`harness/bo_gp.py`), Hyperband or ASHA, and random search on the same harness.
+  - **Setup:** 35 datasets × 2 sizes × 10 repeats = 700 subsets. Each subset is BO-shaped and every model in it has equal cost: small is 8 full curves + 32 at e = 5 (target-only: 11 full), large is 16 + 64 (target-only: 22). Paired Wilcoxon tests run across datasets.
+  - **Result (Dec 2026), L = 2, small/large, default MF-RFF settings (Gaussian kernel, generic bandwidth box):**
+    - MF GP: CRPS 0.109/0.092, 90% coverage 0.86/0.86.
+    - MF-RFF (non-linear link): CRPS 0.131/0.106, coverage 0.72/0.78.
+    - Target-only MF-RFF: coverage 0.62/0.65, NLL 9.6/3.3. On CRPS it beats the target-only GP on 0/35 datasets (small) and 1/35 (large).
+    - The low fidelity helps both families. L = 3 ≈ L = 2. On CRPS the linear and non-linear links tie; linear has the better regret.
+  - **Diagnosis:** MF-RFF is overconfident. At small N, maximum-likelihood tuning switches inputs off (bandwidth at the lower bound).
+  - **Settings study (option 1: settings only, no model code changes), `--variant` in `lcbench_surrogate.py`:**
+    - A nugget floor, Matérn 5/2, m_min = 300 and 10 restarts give small CRPS gains and do not fix calibration; 10 restarts make calibration worse.
+    - A narrow upper bandwidth bound makes calibration worse.
+    - `gp_box` fixes calibration. It restricts log10 η to (−0.34, 1.43), the 90% range of BoTorch's Gamma(3, 6) length-scale prior.
+      - Coverage: target-only 0.79/0.81, non-linear 0.84/0.86, linear 0.81/0.83.
+      - Target-only ties the target-only GP on CRPS (small: 17/35, p = 0.69).
+      - The L = 2 linear model ties the MF GP on regret at small sizes (19/35).
+      - 42–58% of the bandwidths sit at a box edge.
+    - The MF models still lose to the MF GP on CRPS (1–3/35).
+    - These settings lead to the length-scale hyperprior (`bandwidth_prior`, `docs/hyperprior_design.pdf`): the same information as `gp_box`, as a soft penalty instead of hard bounds.
+  - **Hyperprior result (Dec 2026): Gamma(3, 6) fails the design doc's acceptance test.**
+    - Variants: `prior_gamma`, and `prior_gamma_matern52` with Matérn 5/2.
+    - What passes: coverage rises to 0.85–0.88, about the MF GP's 0.86, and no bandwidth sits at a box edge.
+    - What fails: CRPS and rmse_top are significantly worse than `gp_box` (and than `gp_box_matern52`) for all three models at both sizes, p < 0.02. The non-linear link is hit hardest: CRPS +0.02 and rmse_top +0.04–0.07.
+    - Cause: at these N the likelihood is nearly flat, so the prior's mode at ℓ = 1/3 decides.
+      - Median level-0 ℓ for the target-only model: 0.36–0.38 with the prior, 1.05 (the box edge) under `gp_box`, and 2.35 with no constraint.
+      - Moving one input from ℓ = 1/3 to ℓ ≈ 1 costs only about 2 nats, but across 7 inputs it adds up to about 14 nats.
+      - The forced short length-scales widen the bands but make the mean noisier.
+    - Matérn 5/2 does not change the picture.
+    - η_f stays at a bound in 7–13% of fits, so leaving it unpenalized is not a problem.
+    - `bandwidth_prior` stays off by default.
+  - **LogNormal result (Dec 2026): BoTorch's `SingleTaskGP` prior (`bandwidth_prior='lognormal'`, mode ℓ = 0.54 at d = 7, at most 2.1 nats per input across the box) fails on coverage.**
+    - Variants: `prior_lognormal`, and `prior_lognormal_matern52` with Matérn 5/2.
+    - The non-linear L = 2 model has the best mean of any MF-RFF variant:
+      - CRPS 0.115/0.098 and rmse_top 0.208/0.173 (small/large);
+      - it beats `gp_box_matern52` on CRPS on 30/25 of 35 datasets;
+      - it still loses to the MF GP on CRPS (3 and 7 of 35).
+    - Coverage is 0.04–0.10 below `gp_box`: 0.81/0.80 non-linear, 0.77/0.77 linear, 0.73/0.71 target-only.
+    - No input is switched off; the median ℓ is 0.9–1.0. So switched-off inputs are not the whole cause of the overconfidence.
+    - Across the settings there is a single trade-off: shorter ℓ (Gamma) gives good coverage and a poor mean; longer ℓ (LogNormal) gives a good mean and poor coverage.
+    - Untested hypothesis: too few random features at small N to express uncertainty. Next check: `prior_lognormal` with `m_min=300`.
+    - Matérn 5/2 changes little: coverage +0.01–0.04, slightly worse mean.
+  - **More features, `m_min=300` (Dec 2026).**
+    - Under ML (`m300`) the extra features do not fix calibration.
+    - With a prior they improve every metric.
+    - **`prior_gamma_m300` (Gamma(3, 6) + `m_min=300`) is the first setting to pass the design doc's criteria, for the linear L = 2 model.**
+      - Values are small/large designs; "wins" counts datasets out of 35 where the linear model is better.
+      - Against `prior_gamma`: CRPS better on 35/35 datasets at both sizes; coverage +0.02.
+      - CRPS 0.107/0.099, coverage 0.88/0.88 (MF GP 0.86), rmse_top 0.193/0.168.
+      - Against `gp_box`: coverage +0.07/+0.06; CRPS tie at small sizes (p = 0.08) and better at large (27/35, p < 0.001); no input at a bound.
+      - Regret ties the MF GP: 0.032/0.028 against 0.034/0.026 (18/35 p = 0.72, 15/35 p = 0.39).
+      - On CRPS the MF GP still wins the paired test (linear wins on 5/35 and 4/35 datasets).
+      - Fit time is 0.9/1.5 s, about the same as the MF GP.
+    - Target-only with `prior_gamma_m300`: coverage 0.90/0.89; it ties the target-only GP on CRPS (13/35, 14/35).
+    - The non-linear link keeps a poor mean under the Gamma prior even with 300 features: CRPS 0.129/0.116, behind `gp_box` on 2–3/35 datasets. Its best setting is `prior_lognormal_matern52_m300`: CRPS 0.119/0.097, coverage 0.84/0.82, at about 18 s per fit.
+    - This supports the explanation that short Gamma length-scales need more random features. It held for the linear link, not the non-linear one.
+    - `prior_gamma_matern52_m300` (the MF GP's own prior and kernel) is worse than the Gaussian kernel for the linear model:
+      - CRPS is worse on 24/35 and 30/35 datasets, rmse_top on 28/35 and 23/35;
+      - regret against the MF GP becomes a loss at large sizes (12/35, p = 0.012);
+      - coverage rises by only +0.005.
+      - Matching the GP's kernel does not close the gap. The Gaussian kernel stays.
+  - **Split by dataset group (best setting per link).**
+    - No group favors the non-linear link.
+    - The linear model with Gamma + m300 ties the MF GP on regret in both groups: informative 12/18 and 10/18, uninformative 6/17 and 5/17, none significant.
+    - The non-linear model with LogNormal + Matérn + m300 loses on regret to both the linear model (15/18 informative) and the MF GP.
+    - MF models beat target-only on CRPS in both groups. In regret at large sizes, the low fidelity pays off only in the informative group.
+  - **Where the remaining CRPS gap comes from (linear, Gamma + m300, against the MF GP):**
+    - Over all held-out configurations the mean is worse: rmse_all on 33/35 and 34/35 datasets, rho_all on 30/35 and 31/35.
+    - On the best 10% it ties: rmse_top and rho_top not significant, regret tied.
+    - The gap is in the global mean, not the spread, and coverage is already 0.88.
+    - So a prior on λ, or leave-one-out tuning of λ, would not close it. Both are deferred, not used in replay. Revisit them if P4 shows overconfident BO behavior, or in live training, where seed noise is real and measurable.
+  - **Decided for P4 (Dec 2026, approved):**
+    - the linear L = 2 link as the single primary MF-RFF arm;
+    - `bandwidth_prior='gamma'` and `m_min=300` in `BAYES_BO`, Gaussian kernel;
+    - the non-linear arm dropped from the main run; possible later on the cluster with LogNormal + Matérn + m300.
+- **P3, replay code (former C1). Code done (Dec 2026); pilot pending:**
+  - **Pool mode** (`bo/loop.py`): `bo_select(..., candidates, cand_mask)` scores every allowed (candidate, level) pair exactly and returns the candidate's `index`. `candidate_mask(seen, mode)` gives the pairs worth evaluating: in prefix mode, levels above every observed one. `BayesOptMF(..., candidates=)` tracks `cand_seen`, and `tell(..., index=i)` records candidate i.
+  - **Gradient-free moments** for pool scoring. `model.trajectory_moments` (approved model change) and `grad=False` in `ei_target`, `mf_ei` and `_log_aei_factors` give identical values. 2000 candidates take 0.24 s instead of 80 s.
+  - **Replay harness** (`harness/replay.py`):
+    - `Curves` stores the val and test curves and the level epochs.
+    - An evaluation at level l records the new levels 0..l and is charged c_l once. A promotion restarts the run and is charged c_l in full, the same for every arm; no continuation from checkpoints.
+    - No pair is evaluated twice. Regret is the final validation error of the recommendation minus the pool's best, and the test error is kept too.
+    - Arms: `run_rff` (MF-RFF via `BayesOptMF` pool mode, MF-LogEI), `run_rff_mfkg` (MF-RFF with the pool MFKG), `run_gp` ('logei': SingleTaskGP + qLogNEI as `bo_gp.py`; 'mfkg': SingleTaskMultiFidelityGP with the pool MFKG; `bo_gp.py` itself unchanged), `random_search`, `hyperband`, `bohb` and `dehb` with any rung list. Model arms recommend in-sample; the others the best observed target value.
+  - **First pilot (Dec 2026, `Data/lcbench/bo/pilot_v1/`, adult and credit-g, one replicate): GP MF-LogEI collapsed.** `gp_mf` (BoTorch's MF GP with the augmented EI) spent the whole budget after the initial design at epoch 5 (192 of 192 evaluations), so it could only recommend one of the 8 initial full curves. The GP's α₁ and α₂ stay near 1 at unseen configurations, so a 10× cheaper epoch-5 evaluation always wins. MF-RFF MF-LogEI split its budget (59 at epoch 5, 13 full) on both datasets. Augmented EI is not an HPO criterion in practice (BoTorch pairs the MF GP with MFKG), so `gp_mf` was replaced by `gp_mfkg`.
+  - **Pool MFKG** (`replay.discrete_kg`, `_kg_select`): the multi-fidelity knowledge gradient of Wu et al. (2019) with the inner maximum over the finite pool, which is the discrete KG of Frazier, Powell and Dayanik (2009).
+    - KG(x, l) = E[max_i μ⁺_T(x_i)] − max_i μ_T(x_i), with μ⁺ linear in the standardized observation Z. It is computed exactly from the upper envelope of the lines a_i + b_i Z, after dropping lines dominated by the current best on |Z| ≤ 10.
+    - The choice is argmax over unseen pairs of KG / cost[l]. Only the observation at level l enters (standard MFKG); the free lower levels of a prefix run are ignored, which trace-aware KG (taKG) would use.
+    - **GP inputs:** the exact posterior covariance between the pool at the target and the candidates. bo_test Q5 matches BoTorch's `fantasize` Monte Carlo KG.
+    - **MF-RFF inputs** (`rff_kg_inputs`): a = −mean_T, and the covariances from the centered coupled draws of `trajectory_moments`. Var y_l = Var_s Z_l + mean σ²_l. This is Gaussian conditioning on the draws, as in ALC, with Monte Carlo error from S.
+    - An exact MF-RFF KG is possible. At the target it is closed form, via per-trajectory cross-leverages ψ_s(x_i) K_s⁻¹ ψ_s(x)ᵀ, a mixture of Student-t distributions, and an upper envelope. For a level-0 observation it is a 1-D quadrature with rank-one Schur updates. It needs new model methods, so it is deferred until rff_mfkg proves worth it (approval required).
+  - **Smoke test (adult, one replicate): gp_mfkg collapsed too.** It made 192 of 192 evaluations at epoch 5 and no full run, so its regret stayed at 0.0145. That took 1087 s (608 fit, 478 acquisition), the slowest arm. rff_mfkg made 100 epoch-5 evaluations and 9 full runs and reached regret 0, in 420 s.
+    - So the collapse is not specific to augmented EI.
+    - Likely cause: KG values improving the predicted target anywhere in the pool, as in Wu et al.'s recommendation rule, while we recommend in-sample.
+    - Hence the **pool-wide recommendation**, recorded for every model arm as `regret_pool`, `test_pool` and `index_pool`: the best predicted final error over all 2000 configurations, trained to the final epoch or not.
+    - It is a diagnostic. In-sample stays the main metric: the pool-wide pick may never have been fully trained, and only model arms have it.
+  - **BOHB and DEHB** (both on rungs {2, 6, 17, 51}, no initial design, promotions restart):
+    - `bohb` reimplements hpbandster's KDE config generator with its defaults, since hpbandster needs `netifaces` compiled from source and is unmaintained:
+      - the best 15% form the "good" set;
+      - 64 samples per proposal;
+      - bandwidth factor 3, minimum bandwidth 1e-3;
+      - one third of proposals random;
+      - at least d + 1 points before a model is used;
+      - normal-reference bandwidths, and the model of the highest rung that has one.
+    - `dehb` uses the `dehb` 0.1.2 package through ask/tell. Setting min_fidelity = 51/27 gives DEHB's fidelity grid {1.9, 5.7, 17, 51}, mapped onto the rungs.
+    - Each proposal goes to the nearest (Euclidean, unit cube) configuration not yet seen at that rung or above. DEHB is told that configuration's error, a nearest-neighbour lookup.
+  - **Driver** (`bo_experiments/lcbench_bo.py`):
+    - Ten arms: `rff_mf_ei`, `rff_mfkg`, `rff_l1`, `gp_mfkg`, `gp_ei`, `random`, `hb2` (rungs {5, 51}), `hb4`, `bohb` and `dehb` (rungs {2, 6, 17, 51}).
+    - Budget 1530 epochs. Initial design 8 full + 32 at epoch 5, or 11 full for the target-only arms. Shared per replicate.
+    - One JSON per (dataset, replicate, arm) in `Data/lcbench/bo/<out>/`, so runs resume. Options `--pilot` (adult and credit-g, 3 replicates) and `--summary` (in-sample regret at half and full budget, test error, pool-wide regret for model arms, time, low-fidelity share, paired tests).
+    - BO overhead is not charged; replay counts epochs. For scale, LCBench's recorded training time has a median of about 12 s for 5 epochs and 126 s for 51 epochs (dataset medians). On adult the overhead of the MF model arms is about 9–13% (MF-RFF) and 21–33% (MF GP) of the training time of a 1530-epoch budget.
+  - **Checks:** `bo_test` A2 (moments without gradients), 3f (pool mode) and phase 8 (replay, pool MFKG, BOHB, DEHB).
+  - **Windows:** import torch before the model has run BLAS code, or torch's DLLs fail to load (`shm.dll`, WinError 127). `run_job` imports torch in every job, because a loky worker may run a GP job after an MF-RFF one; `bo_test` imports it at start for phases 6 and 8.
 - **P4, replayed BO.**
-  - **Arms:** MF-RFF MF-LogEI (link from P2), GP MF-LogEI, GP LogEI (single fidelity), MF-RFF with L = 1 and LogEI (free in replay), Hyperband or ASHA, and random search.
+  - **Arms:** MF-RFF MF-LogEI (link from P2), MF-RFF MFKG, GP MFKG (replaced GP MF-LogEI after the first pilot), GP LogEI (single fidelity), MF-RFF with L = 1 and LogEI (free in replay), Hyperband (two rung sets), BOHB, DEHB, and random search.
   - **Budget:** equal for every arm, in full-training equivalents (30, as in stage D).
   - **Replicates:** 10–20 paired replicates per dataset, sharing the initial design.
   - **Statistics:** regret per dataset, then paired tests across the 35 datasets. The many datasets give the statistical power that Perdikaris and PD1 lacked.
@@ -106,11 +211,15 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
 - **Minimization** of a transformed objective (validation loss). The target is level T = L − 1.
 - **Fidelity:** single mode first. Each level is an independent run with cost c_l, matching the non-nested, noisy setting of the model. Use L = 2 with a cost ratio ≥ 10 to start.
 - **Evaluations:** one at a time. The loop's `ask()` will take a `pending` list from the start, so parallel workers can be added later.
-- **Model settings for BO:**
+- **Model settings for BO** (`bo_settings.BAYES_BO`):
   - generic bandwidth boxes: `eta_bounds=None, eta_bounds_f=None`;
   - `nugget_bounds=(-8, 0)`;
-  - `m_min=100`;
+  - `m_min=300` (100 until P2);
+  - `bandwidth_prior='gamma'`: Gamma(3, 6) on the input length-scales, MAP tuning (none until P2);
+  - Gaussian kernel;
   - S = `n_samples` of 500–1000.
+  - Changed after P2 (Dec 2026, approved). The synthetic and PD1 studies used `m_min=100` and no prior. `lcbench_surrogate.py` keeps the old settings frozen as its base, so P2 stays reproducible.
+- **Link for P4:** linear L = 2 is the single primary MF-RFF arm, fixed before P4. The non-linear link is not in the main P4 run.
 - **Output transform:** one shared log of the loss for all levels. Diverged runs are capped at the log of the loss of an untrained model and flagged.
 - **Dual form only** (p > N), as in the model.
 
@@ -123,14 +232,16 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
 | `bo/transforms.py` | `OutputTransform(kind, cap)`: 'none', 'log', 'log_shift', 'yeo_johnson'; `fit` on outputs pooled over levels, `transform`, `inverse`, `capped` |
 | `bo/space.py` | `Param` (float, log, integer, log-integer, powers of a base) and `SearchSpace`: unit-cube coordinates ↔ values; `snap`, `neighbors`, `configs`, `sobol`, `lhs`; `int_seed` |
 | `bo/optimize.py` | `build_pool` (Sobol points plus Gaussian perturbations around given points) and `optimize_acqf` (screen, separated L-BFGS-B starts, discrete snapping and neighbour rescoring, log or linear scale) |
-| `bo/loop.py` | `CRITERIA`, `bo_select`, `recommend`, `BayesOptMF` (ask/tell, save/load), `run_bo_loop` |
-| `bo_experiments/bo_test.py` | Checks: 1 model API; 2 math, acquisitions, transform; 3 space, optimizer, loop; 4 benchmarks and baselines; 5 HPO benchmarks; 6 BoTorch GP baselines; 7 MF-LogEI against an independent recomputation. `python -m bo_experiments.bo_test [1] ... [7]`. Exit code 1 on failure. No GPy needed; uses mpmath if present; phases 5–6 skip without their packages. Phase 3 also saves `plots/bo/perdikaris_acquisitions.png` |
+| `bo/loop.py` | `CRITERIA`, `bo_select` (continuous, or pool mode with `candidates`), `candidate_mask`, `recommend`, `BayesOptMF` (ask/tell, save/load, pool mode), `run_bo_loop` |
+| `bo_experiments/bo_test.py` | Checks: 1 model API (A2: `trajectory_moments` = the gradient version's values; R1–R3: the `bandwidth_prior` penalty against scipy, `None` reproducing the default fit bit for bit, MAP ≤ ML on J); 2 math, acquisitions, transform; 3 space, optimizer, loop, pool mode (3f); 4 benchmarks and baselines; 5 HPO benchmarks; 6 BoTorch GP baselines; 7 MF-LogEI against an independent recomputation; 8 replay harness on synthetic curves (pool MFKG against BoTorch's fantasies, BOHB, DEHB). `python -m bo_experiments.bo_test [1] ... [8]`. Exit code 1 on failure. No GPy needed; uses mpmath if present; phases 5–6 skip without their packages. Phase 3 also saves `plots/bo/perdikaris_acquisitions.png` |
 | `harness/bo_baselines.py`, `harness/bo_experiment.py` | Phase 4: random search and Hyperband; the study runner (`run_bo_experiment`, `summarize`, `merge_studies`) |
 | `harness/bo_gp.py` | BoTorch GP baselines: GP LogEI (SingleTaskGP + qLogNEI, target data only) and GP MF-LogEI (SingleTaskMultiFidelityGP with the MF-LogEI criterion) |
 | `harness/hpo_benchmarks.py`, `bo_experiments/hpo_pd1.py` | Phase 5: PD1 oracles (XGBoost surrogates) and the HPO driver (`--task`, `--kernel`, `--gp`, `--merge`) |
 | `harness/lcbench.py` | Stage P: LCBench. `SPACE` (7 numeric parameters), `convert()` (raw JSON in `~/hpo_cache/lcbench/` or `$LCBENCH_RAW` → `Data/lcbench/<name>.npz`), `names()`, `load()`, `balanced_error()`. Curve index 0..51: 0 is untrained, 51 (`FINAL`) is the target |
 | `bo_experiments/lcbench_fidelity.py` | Stage P1: rank correlation of the error after e epochs with the final error, per dataset (all configurations and the best 10%), plus saturation checks → `Data/lcbench/fidelity.json` (with the dataset groups), `plots/lcbench/fidelity.png` |
-| `bo_experiments/lcbench_surrogate.py` | Stage P2: surrogate test with no BO loop. MF-RFF (nl, l) and `SingleTaskMultiFidelityGP` at L = 2 and 3, plus target-only MF-RFF and `SingleTaskGP` at equal cost, fitted on random BO-shaped subsets and scored on held-out configurations (RMSE, Spearman, exploitation regret, NLL, CRPS, 90% coverage) → `Data/lcbench/surrogate.json` |
+| `bo_experiments/lcbench_surrogate.py` | Stage P2: surrogate test with no BO loop. MF-RFF (nl, l) and `SingleTaskMultiFidelityGP` at L = 2 and 3, plus target-only MF-RFF and `SingleTaskGP` at equal cost, fitted on random BO-shaped subsets and scored on held-out configurations (RMSE, Spearman, exploitation regret, NLL, CRPS, 90% coverage) → `Data/lcbench/surrogate.json`. `--variant NAME` refits the MF-RFF models with other settings (`VARIANTS`) on the same subsets → `surrogate_<NAME>.json`; `--compare NAME...` tests them against the GPs and each other |
+| `harness/replay.py` | Stage P3: replay on stored curves. `Curves`, `discrete_kg` (exact pool KG), `run_rff`, `run_rff_mfkg`, `run_gp` ('logei', 'mfkg'), `random_search`, `hyperband`, `bohb`, `dehb` (pool versions of every arm, prefix observations, restart cost for promotions) |
+| `bo_experiments/lcbench_bo.py` | Stage P4: replayed BO on LCBench (10 arms, 35 datasets × replicates), resumable per job, `--pilot`, `--summary` (regret at half and full budget, by dataset group, paired Wilcoxon tests) |
 | `bo_experiments/bo_settings.py`, `bo_noisy_<fn>.py` | Phase 4: shared models, criteria, optimizer settings and command line; one driver per benchmark (perdikaris, branin, hartmann3, hartmann6) |
 | `bo_experiments/m_min_study.py` | Small-N calibration study of `m_min` (coverage, mean z², RMSE). GPy GP reference if available. Saves `plots/bo/m_min_study.npz` |
 

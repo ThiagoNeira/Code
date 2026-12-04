@@ -15,6 +15,11 @@ Multi-fidelity Bayesian optimization (minimization) with MF_RFF_bayes.
                 level and is recorded; warnings are recorded too. save/load keep the state on disk.
   run_bo_loop   closed loop for benchmarks, built on ask/tell; the initial design's cost counts.
 
+Pool mode (bo_select / BayesOptMF with `candidates`): the choice is restricted to a finite set of
+configurations, e.g. replay on stored learning curves (harness/replay.py). The criterion is scored
+exactly on every candidate from one gradient-free model.trajectory_moments call; candidate_mask
+keeps only the (candidate, level) pairs that add information.
+
 Criteria (CRITERIA): 'ei' and 'logei' evaluate the target level only (the ablation: low fidelities
 inform the model but are never chosen); 'mf_ei' and 'mf_logei' (augmented EI) choose the level.
 'ei' and 'mf_ei' are optimized on the linear scale (the classic practice), the others on the log
@@ -44,19 +49,35 @@ FAILURES = (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 # One decision
 # =====================================================================
 def _criterion(model, criterion, level, y_star, student_t):
-    """(f_and_grad, pool_values(X_pool, mo_pool)) for one level."""
+    """(f_and_grad, pool_values(X_pool, mo_pool)) for one level. pool_values needs no gradients:
+    mo_pool may come from trajectory_moments or trajectory_moments_grad (same values)."""
     if criterion in ('ei', 'logei'):
         log = criterion == 'logei'
         f = lambda X: acq.ei_target(model, X, y_star, log=log, student_t=student_t)
-        return f, lambda X, mo: acq.ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo)[0]
+        return f, lambda X, mo: acq.ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo,
+                                              grad=False)[0]
     log = criterion == 'mf_logei'
     f = lambda X: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t)
-    return f, lambda X, mo: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t, mo=mo)[0]
+    return f, lambda X, mo: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t, mo=mo,
+                                      grad=False)[0]
+
+
+def candidate_mask(seen, mode):
+    """
+    (n_c, L) mask of the (candidate, level) pairs worth evaluating, from `seen` (n_c, L), the levels
+    already observed per candidate. 'single': any level not yet observed. 'prefix' and 'nested': a
+    level above every observed one (an evaluation at l observes 0..l, so lower levels add nothing).
+    """
+    seen = np.asarray(seen, dtype=bool)
+    if mode == 'single':
+        return ~seen
+    above = np.flip(np.logical_or.accumulate(np.flip(seen, axis=1), axis=1), axis=1)   # seen at >= l
+    return ~above
 
 
 def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', rng=None,
               n_screen=1024, n_starts=5, min_sep=0.05, maxiter=200, n_local=64, local_sd=0.05,
-              kappa=1.0, student_t=True):
+              kappa=1.0, student_t=True, candidates=None, cand_mask=None):
     """
     One BO decision on a fitted model.
 
@@ -71,10 +92,17 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
     n_screen, n_starts, min_sep, maxiter, n_local, local_sd : see optimize.build_pool / optimize_acqf;
                 the local candidates are drawn around the incumbent and the in-sample recommendation.
     kappa     : incumbent risk aversion (acquisition.incumbent). student_t: EI components.
+    candidates: optional (n_c, d) finite set of unit coordinates (pool mode, e.g. replay on stored
+                learning curves): the criterion is scored on every candidate from one gradient-free
+                trajectory_moments call and the exact argmax is taken; no continuous search, so the
+                screening and L-BFGS-B options are ignored.
+    cand_mask : optional (n_c, L) bool, the (candidate, level) pairs that may be chosen (default all;
+                see candidate_mask).
 
     Returns None if no level may be chosen, else a dict: 'level', 'x' (d,), 'crit' (L,) per unit
     cost on the criterion's scale (-inf where not allowed), 'value' (L,) the maximized criterion,
-    'X_best' (L, d), 'scale', 'y_star', 'x_star', 'x_rec'.
+    'X_best' (L, d), 'scale', 'y_star', 'x_star', 'x_rec'; in pool mode also 'index' (the chosen
+    candidate) and 'index_best' (L,) (-1 where no candidate was allowed).
     """
     if criterion not in CRITERIA:
         raise ValueError(f"criterion must be one of {list(CRITERIA)}; got {criterion!r}.")
@@ -90,6 +118,9 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
 
     y_star, x_star = acq.incumbent(model, X_T, kappa=kappa)
     _, x_rec = acq.incumbent(model, X_T, kappa=0.0)
+    if candidates is not None:
+        return _select_pool(model, criterion, scale, run, allowed, candidates, cand_mask, y_star,
+                            x_star, x_rec, student_t)
     X_local = np.unique(np.vstack([x_star, x_rec]), axis=0)
     X_pool = build_pool(space, n_screen, rng=rng, X_local=X_local, n_local=n_local, local_sd=local_sd)
     mo_pool = model.trajectory_moments_grad(X_pool, level=T)
@@ -106,6 +137,31 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
     out = {'level': level, 'x': X_best[level].copy(), 'crit': crit, 'value': value, 'X_best': X_best,
            'scale': scale, 'y_star': y_star, 'x_star': x_star, 'x_rec': x_rec}
     return out
+
+
+def _select_pool(model, criterion, scale, run, allowed, candidates, cand_mask, y_star, x_star, x_rec,
+                 student_t):
+    """Pool-mode body of bo_select: exact argmax of the criterion per unit cost over the candidates."""
+    L, T, d = model.L, model.L - 1, model.d
+    C = np.asarray(candidates, dtype=float).reshape(-1, d)
+    mask = (np.ones((len(C), L), dtype=bool) if cand_mask is None
+            else np.asarray(cand_mask, dtype=bool).reshape(len(C), L))
+    mo = model.trajectory_moments(C, level=T)
+    crit, value = np.full(L, -np.inf), np.full(L, np.nan)
+    X_best, index_best = np.full((L, d), np.nan), np.full(L, -1)
+    for l in np.flatnonzero(allowed):
+        if not mask[:, l].any():
+            continue
+        v = np.where(mask[:, l], _criterion(model, criterion, l, y_star, student_t)[1](C, mo), -np.inf)
+        i = int(np.argmax(v))
+        index_best[l], X_best[l], value[l] = i, C[i], v[i]
+        crit[l] = v[i] - np.log(run[l]) if scale == 'log' else v[i] / run[l]
+    if not (index_best >= 0).any():               # no (candidate, level) pair left
+        return None
+    level = int(np.argmax(np.where(index_best >= 0, crit, -np.inf)))
+    return {'level': level, 'x': X_best[level].copy(), 'crit': crit, 'value': value, 'X_best': X_best,
+            'scale': scale, 'y_star': y_star, 'x_star': x_star, 'x_rec': x_rec,
+            'index': int(index_best[level]), 'index_best': index_best}
 
 
 def recommend(model, X_T, mode='in_sample', space=None, rng=None, n_screen=1024, n_starts=5, maxiter=200):
@@ -169,10 +225,15 @@ class BayesOptMF:
     recommend_mode : 'in_sample' or 'global' (see recommend).
     select_kw      : options passed to bo_select (n_screen, n_starts, min_sep, maxiter, n_local,
                      local_sd, kappa, student_t).
+    candidates     : optional (n_c, d) finite set of unit coordinates (pool mode, as in bo_select).
+                     tell(..., index=i) records that candidate i was observed at that level; ask()
+                     only proposes (candidate, level) pairs that add information (candidate_mask)
+                     and returns the candidate's 'index'. The fallback is a random such pair at the
+                     cheapest affordable level; ask() returns None when none is left.
     """
 
     def __init__(self, make_model, space, costs, criterion='mf_logei', mode='single', budget=None,
-                 transform=None, seed=0, recommend_mode='in_sample', select_kw=None):
+                 transform=None, seed=0, recommend_mode='in_sample', select_kw=None, candidates=None):
         if criterion not in CRITERIA:
             raise ValueError(f"criterion must be one of {list(CRITERIA)}; got {criterion!r}.")
         acq.run_costs([1.0], mode)                                  # validates mode
@@ -189,6 +250,8 @@ class BayesOptMF:
         self.spent = 0.0
         self.history = []
         self.model, self._model_N = None, None
+        self.candidates = None if candidates is None else np.asarray(candidates, dtype=float).reshape(-1, space.d)
+        self.cand_seen = None if candidates is None else np.zeros((len(self.candidates), self.L), dtype=bool)
 
     # ---- data
     def _unit(self, x):
@@ -196,10 +259,17 @@ class BayesOptMF:
             return self.space.to_unit(x)[0]
         return self.space.snap(np.asarray(x, dtype=float).reshape(1, -1))[0]
 
-    def tell(self, x, level, y, cost=None):
+    def tell(self, x, level, y, cost=None, index=None):
         """Records y (raw, possibly NaN / inf for a diverged run) at x (unit coordinates or a config
-        dict) and level; charges `cost` (default: the nominal cost of the level)."""
-        u = self._unit(x)
+        dict) and level; charges `cost` (default: the nominal cost of the level). In pool mode,
+        index=i records candidate i (its stored coordinates are used and x may be None)."""
+        if index is not None:
+            if self.candidates is None:
+                raise ValueError("index= needs candidates (pool mode).")
+            u = self.candidates[index]
+            self.cand_seen[index, level] = True
+        else:
+            u = self._unit(x)
         self.X[level] = np.vstack([self.X[level], u])
         self.y[level] = np.append(self.y[level], float(y))
         self.spent += float(self.costs[level] if cost is None else cost)
@@ -235,6 +305,10 @@ class BayesOptMF:
         allowed = self.affordable()
         if not CRITERIA[self.criterion][1]:
             allowed[:self.L - 1] = False
+        mask = None
+        if self.candidates is not None:
+            mask = candidate_mask(self.cand_seen, self.mode)
+            allowed &= mask.any(axis=0)
         if not allowed.any():
             return None
         rec = {'spent': self.spent, 'N': self.n_points()}
@@ -250,21 +324,29 @@ class BayesOptMF:
             t0 = time.perf_counter()
             try:
                 sel = bo_select(model, self.criterion, self.costs, self.space, self.X[self.L - 1],
-                                allowed=allowed, mode=self.mode, rng=self.rng, **self.select_kw)
+                                allowed=allowed, mode=self.mode, rng=self.rng, candidates=self.candidates,
+                                cand_mask=mask, **self.select_kw)
             except FAILURES as e:
                 rec['fallback'] = f"select: {type(e).__name__}: {e}"
             rec['acq_time'] = time.perf_counter() - t0
         if sel is None:                                             # fallback: random point, cheapest level
             run = acq.run_costs(self.costs, self.mode)
             level = int(np.flatnonzero(allowed)[np.argmin(run[allowed])])
-            x = self.space.snap(self.rng.random((1, self.space.d)))[0]
+            if self.candidates is None:
+                x = self.space.snap(self.rng.random((1, self.space.d)))[0]
+            else:
+                rec['index'] = int(self.rng.choice(np.flatnonzero(mask[:, level])))
+                x = self.candidates[rec['index']].copy()
             rec.update(level=level, x=x)
         else:
-            rec.update({k: sel[k] for k in ('level', 'x', 'crit', 'value', 'X_best', 'y_star', 'x_rec')
-                        if k in sel})
+            rec.update({k: sel[k] for k in ('level', 'x', 'crit', 'value', 'X_best', 'y_star', 'x_rec',
+                                            'index') if k in sel})
         self.history.append(rec)
-        return {'x': rec['x'], 'config': self.space.configs(rec['x'][None])[0], 'level': rec['level'],
-                'record': rec}
+        out = {'x': rec['x'], 'config': self.space.configs(rec['x'][None])[0], 'level': rec['level'],
+               'record': rec}
+        if 'index' in rec:
+            out['index'] = rec['index']
+        return out
 
     def recommend(self, mode=None):
         """
@@ -286,6 +368,7 @@ class BayesOptMF:
             'mode': self.mode, 'budget': self.budget, 'seed': self.seed,
             'recommend_mode': self.recommend_mode, 'select_kw': self.select_kw,
             'transform': {'kind': tr.kind, 'cap': tr.cap, 'shift_frac': tr.shift_frac},
+            'cand_seen': self.cand_seen,
         })
 
     def save(self, path):
@@ -294,13 +377,16 @@ class BayesOptMF:
             json.dump(self.state(), fh)
 
     @classmethod
-    def load(cls, path, make_model, space):
-        """Restores a saved state; make_model and space are supplied again (they are code)."""
+    def load(cls, path, make_model, space, candidates=None):
+        """Restores a saved state; make_model, space (and, in pool mode, candidates) are supplied
+        again (they are code or data)."""
         with open(path) as fh:
             s = json.load(fh)
         bo = cls(make_model, space, s['costs'], criterion=s['criterion'], mode=s['mode'],
                  budget=s['budget'], transform=OutputTransform(**s['transform']), seed=s['seed'],
-                 recommend_mode=s['recommend_mode'], select_kw=s['select_kw'])
+                 recommend_mode=s['recommend_mode'], select_kw=s['select_kw'], candidates=candidates)
+        if candidates is not None and s.get('cand_seen') is not None:
+            bo.cand_seen = np.asarray(s['cand_seen'], dtype=bool)
         bo.X = [np.asarray(X, dtype=float).reshape(-1, space.d) for X in s['X']]
         bo.y = [np.asarray(y, dtype=float) for y in s['y']]
         bo.spent, bo.history = float(s['spent']), s['history']

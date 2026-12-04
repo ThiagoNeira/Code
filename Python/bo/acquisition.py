@@ -103,19 +103,26 @@ def incumbent(model, X_T, kappa=1.0):
 # =====================================================================
 # EI and log EI of the target level
 # =====================================================================
-def ei_target(model, X, y_star, log=False, student_t=True, mo=None):
+def ei_target(model, X, y_star, log=False, student_t=True, mo=None, grad=True):
     """
     EI(x) = E[(y* - f_T(x))^+] under the mixture predictive, or log EI (log=True).
     student_t=True (default): the exact Student-t components (nu = N_T + 2a dof, variance c_s H_s);
     False: Gaussian components with the same variance.
-    mo: precomputed model.trajectory_moments_grad(X, level=T), to share it with other criteria.
-    Returns (value (n,), gradient (n, d)).
+    mo: precomputed model.trajectory_moments_grad(X, level=T) (or model.trajectory_moments when
+        grad=False), to share it with other criteria.
+    grad: False returns (value, None), the same values without any gradient work.
+    Returns (value (n,), gradient (n, d) or None).
     """
     if mo is None:
-        mo = model.trajectory_moments_grad(X, level=_target(model))
-    sd, dsd = _component_sd(mo)
+        moments = model.trajectory_moments_grad if grad else model.trajectory_moments
+        mo = moments(X, level=_target(model))
     ys = y_star - mo['y_mean']
     nu = mo['nu'] if student_t else None
+    if not grad:
+        sd = np.sqrt(np.maximum(mo['c'][None, :] * mo['H'], SD_FLOOR ** 2))
+        val = (mixture_log_ei if log else mixture_ei)(mo['mu'], sd, ys, nu=nu)[0]
+        return (np.where(np.isfinite(val), val, LOG_FLOOR) if log else val), None
+    sd, dsd = _component_sd(mo)
     if log:
         val, d_mu, d_sd = mixture_log_ei(mo['mu'], sd, ys, nu=nu)
     else:
@@ -127,47 +134,55 @@ def ei_target(model, X, y_star, log=False, student_t=True, mo=None):
 # =====================================================================
 # Augmented (multi-fidelity) EI
 # =====================================================================
-def _log_aei_factors(model, mo, level):
-    """log(alpha_1 alpha_2) and its gradient (n,), (n, d), from the draws in `mo`."""
+def _log_aei_factors(model, mo, level, grad=True):
+    """log(alpha_1 alpha_2) and its gradient (n,), (n, d) (None if not grad), from the draws in `mo`."""
     T = _target(model)
-    Bl, dBl = _centered(mo['Z'][level], mo['dZ'][level])
+    Zl = mo['Z'][level]
+    Bl = Zl - Zl.mean(axis=1, keepdims=True)
     S = Bl.shape[1]
     var_l = np.mean(Bl ** 2, axis=1)
-    dvar_l = 2.0 * np.einsum('ns,nsd->nd', Bl, dBl) / S
+    if grad:
+        _, dBl = _centered(Zl, mo['dZ'][level])
+        dvar_l = 2.0 * np.einsum('ns,nsd->nd', Bl, dBl) / S
     with np.errstate(divide='ignore', invalid='ignore'):
         sn2 = float(np.mean(model.sig2_draws[level]))
         tot = var_l + sn2
         alpha2 = 1.0 - np.sqrt(sn2 / tot)
-        dalpha2 = 0.5 * np.sqrt(sn2) * tot[:, None] ** -1.5 * dvar_l
         la = np.log(alpha2)
-        dla = dalpha2 / alpha2[:, None]
+        if grad:
+            dalpha2 = 0.5 * np.sqrt(sn2) * tot[:, None] ** -1.5 * dvar_l
+            dla = dalpha2 / alpha2[:, None]
         if level != T:
-            Bt, dBt = _centered(mo['Z'][T], mo['dZ'][T])
+            Zt = mo['Z'][T]
+            Bt = Zt - Zt.mean(axis=1, keepdims=True)
             cov = np.mean(Bt * Bl, axis=1)
             var_t = np.mean(Bt ** 2, axis=1)
-            dcov = (np.einsum('nsd,ns->nd', dBt, Bl) + np.einsum('ns,nsd->nd', Bt, dBl)) / S
-            dvar_t = 2.0 * np.einsum('ns,nsd->nd', Bt, dBt) / S
             la = la + np.log(np.abs(cov)) - 0.5 * np.log(var_t) - 0.5 * np.log(var_l)
-            dla = (dla + dcov / cov[:, None] - 0.5 * dvar_t / var_t[:, None]
-                   - 0.5 * dvar_l / var_l[:, None])
-    return la, dla
+            if grad:
+                _, dBt = _centered(Zt, mo['dZ'][T])
+                dcov = (np.einsum('nsd,ns->nd', dBt, Bl) + np.einsum('ns,nsd->nd', Bt, dBl)) / S
+                dvar_t = 2.0 * np.einsum('ns,nsd->nd', Bt, dBt) / S
+                dla = (dla + dcov / cov[:, None] - 0.5 * dvar_t / var_t[:, None]
+                       - 0.5 * dvar_l / var_l[:, None])
+    return (la, dla) if grad else (la, None)
 
 
 def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True):
     """
     Augmented EI of an evaluation at `level`: EI_T(x) alpha_1 alpha_2, or its log (log=True, the
     default). Not divided by the cost.
-    mo     : precomputed model.trajectory_moments_grad(X, level=T), shared across levels and criteria.
-    grad   : False returns (value, None).
+    mo     : precomputed model.trajectory_moments_grad(X, level=T) (or model.trajectory_moments when
+             grad=False), shared across levels and criteria.
+    grad   : False returns (value, None), the same values without any gradient work.
     Returns (value (n,), gradient (n, d) or None).
     """
     T = _target(model)
     if not 0 <= level <= T:
         raise ValueError(f"level must be in 0..{T}; got {level}.")
     if mo is None:
-        mo = model.trajectory_moments_grad(X, level=T)
-    v, g = ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo)
-    la, dla = _log_aei_factors(model, mo, level)
+        mo = (model.trajectory_moments_grad if grad else model.trajectory_moments)(X, level=T)
+    v, g = ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo, grad=grad)
+    la, dla = _log_aei_factors(model, mo, level, grad=grad)
     if not grad:
         if log:
             val = v + la

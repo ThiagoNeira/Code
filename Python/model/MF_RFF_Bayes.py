@@ -20,6 +20,7 @@ import numpy as np
 import scipy.linalg as sla
 from scipy.stats import qmc, t as sp_t
 from scipy.optimize import minimize
+from scipy.special import gammaln
 from joblib import Parallel, delayed
 from threadpoolctl import threadpool_limits
 
@@ -159,6 +160,49 @@ def _multistart_lbfgsb(fun, bounds, n_starts, n_screen, local_frac, rng):
     return best_x
 
 
+def _lengthscale_gamma_penalty(theta_x, shape, rate, grad=False):
+    """
+    Negative log Gamma(shape, rate) prior density of the ARD length-scales implied by the log10
+    bandwidths theta_x (docs/hyperprior_design.pdf, eqs. 3.3, 3.11, 3.13). With the kernel
+    exp(-sum_j eta_j r_j^2) (and its Matern counterpart), l_j = (2 eta_j)^(-1/2), so
+        l_j(theta_j)       = 2^(-1/2) 10^(-theta_j / 2),
+        R(theta_x)         = sum_j [rate l_j - (shape - 1) log l_j] + d (log Gamma(shape) - shape log rate),
+        dR / dtheta_j      = (ln 10 / 2) [(shape - 1) - rate l_j].
+    The density is evaluated in l, without the Jacobian of theta -> l, as GPyTorch does when it adds
+    prior.log_prob(lengthscale) to the marginal likelihood. Returns R, or (R, dR/dtheta_x) if grad.
+    """
+    theta_x = np.asarray(theta_x, dtype=float)
+    ell = np.sqrt(0.5) * 10.0 ** (-0.5 * theta_x)
+    r = float(np.sum(rate * ell - (shape - 1.0) * np.log(ell))
+              + theta_x.size * (gammaln(shape) - shape * np.log(rate)))
+    if not grad:
+        return r
+    return r, 0.5 * np.log(10.0) * ((shape - 1.0) - rate * ell)
+
+
+def _lengthscale_lognormal_penalty(theta_x, mu, sigma, grad=False):
+    """
+    Negative log LogNormal(mu, sigma) prior density of the ARD length-scales implied by the log10
+    bandwidths theta_x (l_j = 2^(-1/2) 10^(-theta_j / 2), as in _lengthscale_gamma_penalty):
+        R(theta_x)    = sum_j [log l_j + (log l_j - mu)^2 / (2 sigma^2)] + d log(sigma sqrt(2 pi)),
+        dR / dtheta_j = -(ln 10 / 2) [1 + (log l_j - mu) / sigma^2].
+    Evaluated in l without the Jacobian (GPyTorch convention), so the mode is l = exp(mu - sigma^2).
+    BoTorch's SingleTaskGP default is mu = sqrt(2) + log(d) / 2, sigma = sqrt(3) (Hvarfner et al., 2024).
+    Returns R, or (R, dR/dtheta_x) if grad.
+    """
+    theta_x = np.asarray(theta_x, dtype=float)
+    log_ell = 0.5 * np.log(0.5) - 0.5 * np.log(10.0) * theta_x
+    z = (log_ell - mu) / sigma ** 2
+    r = float(np.sum(log_ell + 0.5 * (log_ell - mu) ** 2 / sigma ** 2)
+              + theta_x.size * np.log(sigma * np.sqrt(2.0 * np.pi)))
+    if not grad:
+        return r
+    return r, -0.5 * np.log(10.0) * (1.0 + z)
+
+
+_PRIOR_PENALTIES = {'gamma': _lengthscale_gamma_penalty, 'lognormal': _lengthscale_lognormal_penalty}
+
+
 # =====================================================================
 # 2. L-Level Multi-Fidelity Bayesian RFF Model
 # =====================================================================
@@ -185,6 +229,7 @@ class MF_RFF_bayes:
                  n_screen=5,
                  local_frac=1.0,
                  m_min=None,
+                 bandwidth_prior=None,
                  n_jobs=-1,
                  verbose=True):
 
@@ -209,6 +254,15 @@ class MF_RFF_bayes:
         # Floor on the number of frequencies m_l per level (None: no floor, the formula of
         # _resolve_m alone). Scalar or L values; validated in fit, where L is known.
         self.m_min_init = m_min
+        # Hyperprior on the input length-scales l_j = (2 eta_j)^(-1/2). None: maximum-likelihood tuning
+        # (the default). Otherwise every level is tuned by MAP: NLML + the negative log prior of its d
+        # input length-scales (not the f-input bandwidth, nugget or rho); see docs/hyperprior_design.pdf.
+        #   'gamma'                  Gamma(3, 6), the prior of BoTorch's SingleTaskMultiFidelityGP
+        #   (shape, rate) or ('gamma', shape, rate)
+        #   'lognormal'              LogNormal(sqrt(2) + log(d)/2, sqrt(3)), BoTorch's SingleTaskGP default
+        #   ('lognormal', mu, sigma)
+        # Stored as (kind, p1, p2).
+        self.bandwidth_prior = self._parse_bandwidth_prior(bandwidth_prior, self.d)
         # Workers for the threaded per-trajectory loops of non-linear levels (fit and predict).
         self.n_jobs = int(n_jobs)
         if self.n_jobs == 0:
@@ -263,6 +317,39 @@ class MF_RFF_bayes:
 
     # ------------------------------------------------------------------ utilities
     @staticmethod
+    def _parse_bandwidth_prior(spec, d):
+        """bandwidth_prior argument -> None or (kind, p1, p2); see the comment in __init__."""
+        msg = ("bandwidth_prior must be None, 'gamma', 'lognormal', (shape, rate), ('gamma', shape, rate) "
+               f"or ('lognormal', mu, sigma); got {spec!r}.")
+        if spec is None:
+            return None
+        if isinstance(spec, str):
+            kind = spec.lower()
+            if kind == 'gamma':
+                return ('gamma', 3.0, 6.0)
+            if kind == 'lognormal':
+                return ('lognormal', float(np.sqrt(2.0) + 0.5 * np.log(d)), float(np.sqrt(3.0)))
+            raise ValueError(msg)
+        spec = tuple(spec)
+        if len(spec) == 3 and isinstance(spec[0], str):
+            kind, params = spec[0].lower(), spec[1:]
+        elif len(spec) == 2:
+            kind, params = 'gamma', spec
+        else:
+            raise ValueError(msg)
+        try:
+            p1, p2 = (float(v) for v in params)
+        except (TypeError, ValueError):
+            raise ValueError(msg)
+        if kind == 'gamma' and not (p1 > 1.0 and p2 > 0.0):
+            raise ValueError(f"Gamma bandwidth_prior needs shape > 1 and rate > 0; got ({p1}, {p2}).")
+        if kind == 'lognormal' and not (np.isfinite(p1) and p2 > 0.0):
+            raise ValueError(f"LogNormal bandwidth_prior needs finite mu and sigma > 0; got ({p1}, {p2}).")
+        if kind not in _PRIOR_PENALTIES:
+            raise ValueError(msg)
+        return (kind, p1, p2)
+
+    @staticmethod
     def _resolve_m(N, feature_mult):
         """Resolves number of RFF frequencies m from effective sample size; min 2 for small N."""
         return max(2, feature_mult*min(int(np.sqrt(N) * np.log(N)), int(0.5 * N) - 1))
@@ -292,10 +379,29 @@ class MF_RFF_bayes:
             )
         return score_bayes(design, y, mu=mu, Sigma=Sigma, a=self.a_prior, b=self.b_prior)
 
+    def _add_bandwidth_prior(self, out, theta, grad):
+        """
+        Tuning objective J = NLML + R (docs/hyperprior_design.pdf, eq. 3.12): adds the negative log
+        length-scale prior of the first d entries of theta (the input bandwidths) to the output of
+        _eval_nlml, and its gradient to the first d gradient entries. Identity when the prior is off.
+        """
+        if self.bandwidth_prior is None:
+            return out
+        kind, p1, p2 = self.bandwidth_prior
+        r, g_r = _PRIOR_PENALTIES[kind](theta[:self.d], p1, p2, grad=True)
+        if not grad:
+            return float(out) + r
+        val, g = out
+        g = np.array(g, dtype=float, copy=True)
+        g.reshape(-1)[:self.d] += g_r
+        return val + r, g
+
     # ------------------------------------------------------------------ sequential bandwidth tuning
     def _tune_all_levels(self, X_list, yc_list, eta_bounds_list, eta_bounds_f_list, nugget_bounds_list):
         """
         Sequentially tunes (eta_l [, lam_l]) for levels l = 0, ..., L-1 via multi-start L-BFGS-B.
+        The objective is the NLML (maximum likelihood) or, with bandwidth_prior set, NLML + the negative
+        log prior of the d input length-scales (MAP; _add_bandwidth_prior).
         """
         default_box = (-2.0 - np.log10(self.d), np.log10(5000.0) - np.log10(self.d))
         plugin_weights = [None] * self.L
@@ -329,7 +435,8 @@ class MF_RFF_bayes:
                     theta = np.atleast_1d(theta)
                     omega0 = scale_frequencies(self.base_freq[0], 10.0 ** theta[:self.d])
                     Sigma0 = self._prec_vector(0, 10.0 ** theta[self.d]) if self.tune_nugget else self.Sigma_inv[0]
-                    return self._eval_nlml(phi(X_l, omega0), y_l, X_l, omega0, self.mu[0], Sigma0, grad)
+                    return self._add_bandwidth_prior(
+                        self._eval_nlml(phi(X_l, omega0), y_l, X_l, omega0, self.mu[0], Sigma0, grad), theta, grad)
 
                 theta_opt = _multistart_lbfgsb(
                     obj0, bounds_total, self.n_starts, self.n_screen, self.local_frac, rng_opt
@@ -369,7 +476,8 @@ class MF_RFF_bayes:
                         design = design_buf
                     else:
                         design = phi(X_eff, omega_l)
-                    return self._eval_nlml(design, y_l, X_eff, omega_l, self.mu[lvl], Sigma_l, grad)
+                    return self._add_bandwidth_prior(
+                        self._eval_nlml(design, y_l, X_eff, omega_l, self.mu[lvl], Sigma_l, grad), theta, grad)
 
                 theta_opt = _multistart_lbfgsb(
                     obj_l, bounds_total, self.n_starts, self.n_screen, self.local_frac, rng_opt
@@ -953,15 +1061,29 @@ class MF_RFF_bayes:
           'level'     : the 0-based level.
         S' = S at levels >= 1 and 1 at level 0.
         """
-        X, target = self._check_query(X, level, "trajectory_moments_grad")
-        Z, dZ = self._level0_draws_grad(X)
+        return self._trajectory_moments(X, level, grad=True, caller="trajectory_moments_grad")
+
+    def trajectory_moments(self, X, level=-1):
+        """
+        trajectory_moments_grad without the x-gradients: the same dict, with 'dZ' a list of None and
+        'dmu', 'dH' None; the values come from the same operations. For scoring a fixed candidate
+        set (no gradient-based search), where the gradients dominate the cost: about 0.2 s instead
+        of ~80 s for 2000 points at a linear level with 600 features and S = 500.
+        """
+        return self._trajectory_moments(X, level, grad=False, caller="trajectory_moments")
+
+    def _trajectory_moments(self, X, level, grad, caller):
+        """Shared body of trajectory_moments_grad (grad=True) and trajectory_moments (grad=False)."""
+        X, target = self._check_query(X, level, caller)
+        Z, dZ = self._level0_draws_grad(X, grad=grad)
         Z_list, dZ_list = [Z], [dZ]
         if target == 0:
-            mu, dmu, H, dH = self._level0_moments_grad(X)
+            mu, dmu, H, dH = self._level0_moments_grad(X, grad=grad)
             c = np.array([self.Q0 / (self.N[0] + 2.0 * self.a_prior - 2.0)])
         else:
             for lvl in range(1, target + 1):
-                Z, dZ, mu, dmu, H, dH = self._level_draws_grad(lvl, X, Z, dZ, need_var=lvl == target)
+                Z, dZ, mu, dmu, H, dH = self._level_draws_grad(lvl, X, Z, dZ, need_var=lvl == target,
+                                                               grad=grad)
                 Z_list.append(Z)
                 dZ_list.append(dZ)
             c = self.Q[target] / (self.N[target] + 2.0 * self.a_prior - 2.0)
@@ -991,16 +1113,18 @@ class MF_RFF_bayes:
         dvar = (2.0 / S) * np.einsum('ns,nsd->nd', dev, dmu) + np.einsum('nsd,s->nd', dH, c) / S
         return mean, var, dmean, dvar
 
-    def _level0_moments_grad(self, X):
+    def _level0_moments_grad(self, X, grad=True):
         """
         Level-0 posterior mean mu = phi_0 beta0_hat (centered) and leverage h_0, with gradients,
-        shaped as one trajectory: mu, H (n, 1) and dmu, dH (n, 1, d).
+        shaped as one trajectory: mu, H (n, 1) and dmu, dH (n, 1, d) (None if not grad).
         """
         om0 = self.omega[0]
         phi0 = phi(X, om0)                                                 # (n, p_0)
         mu = phi0 @ self.beta0_hat                                         # (n, 1)
-        dmu = phi_vjp(phi0, np.broadcast_to(self.beta0_hat.T, phi0.shape)) @ om0   # (n, d)
         h0, R0 = kinv_psi(phi0, self.L0, self.phi0_train, self.Sigma_inv[0])
+        if not grad:
+            return mu, None, h0[:, None], None
+        dmu = phi_vjp(phi0, np.broadcast_to(self.beta0_hat.T, phi0.shape)) @ om0   # (n, d)
         dh0 = 2.0 * (phi_vjp(phi0, R0) @ om0)                              # (n, d)
         return mu, dmu[:, None, :], h0[:, None], dh0[:, None, :]
 
@@ -1018,20 +1142,24 @@ class MF_RFF_bayes:
             raise ValueError(f"Requested level={level} out of bounds for L={self.L} levels.")
         return X, target
 
-    def _level0_draws_grad(self, X):
-        """Level-0 draws Z (n, S) = phi_0(X) W_0^T and their gradients dZ (n, S, d)."""
+    def _level0_draws_grad(self, X, grad=True):
+        """Level-0 draws Z (n, S) = phi_0(X) W_0^T and their gradients dZ (n, S, d) (None if not grad)."""
         om0 = self.omega[0]
         phi0 = phi(X, om0)                                                 # (n, p_0)
         Z = phi0 @ self.W[0].T
+        if not grad:
+            return Z, None
         dZ = np.swapaxes(phi_vjp(phi0, self.W[0].T[None]), 1, 2) @ om0
         return Z, dZ
 
-    def _level_draws_grad(self, lvl, X, Z, dZ, need_var):
+    def _level_draws_grad(self, lvl, X, Z, dZ, need_var, grad=True):
         """
         Propagates the draws (Z, dZ) of level lvl - 1 through level lvl >= 1.
         Returns (Z_next, dZ_next, mu, dmu, H, dH): the level-lvl draws and their gradients, plus,
         if need_var, the per-trajectory conditional means mu_s and leverages H_s with their
         gradients (shapes (n, S) and (n, S, d)); otherwise those four are None.
+        grad=False skips every gradient (dZ is None on input; dZ_next, dmu, dH are None); the
+        values come from the same operations.
         """
         n, d, S = X.shape[0], self.d, self.samples
         cache = self.level_cache[lvl]
@@ -1044,12 +1172,18 @@ class MF_RFF_bayes:
             beta, rho = W_lvl[:, :p].T, W_lvl[:, p]                        # (p, S), (S,)
             Z_next = phi_l @ beta + Z * rho[None, :]
             if not need_var:
+                if not grad:
+                    return Z_next, None, mu, dmu, H, dH
                 dB = np.swapaxes(phi_vjp(phi_l, beta[None]), 1, 2) @ om    # (n, S, d)
                 return Z_next, dB + rho[None, :, None] * dZ, mu, dmu, H, dH
 
             h_base, R = kinv_psi(phi_l, cache['L_base'], cache['phi_cache_base'], cache['prec_base'])
-            dh_base = 2.0 * (phi_vjp(phi_l, R) @ om)                       # (n, d)
             rho_hat, a_vec = cache['rho_hat'], cache['a_vec']
+            if not grad:
+                mu = phi_l @ cache['Beta_hat'] + Z * rho_hat[None, :]
+                H = h_base[:, None] + ((Z - phi_l @ cache['B_F']) ** 2) / a_vec[None, :]
+                return Z_next, None, mu, None, H, None
+            dh_base = 2.0 * (phi_vjp(phi_l, R) @ om)                       # (n, d)
             # Contract [Beta_hat | B_F | beta] with the Jacobian in one pass.
             R3 = np.hstack([cache['Beta_hat'], cache['B_F'], beta])        # (p, 3S)
             G3 = np.swapaxes(phi_vjp(phi_l, R3[None]), 1, 2) @ om          # (n, 3S, d)
@@ -1072,10 +1206,12 @@ class MF_RFF_bayes:
         k = 3 if need_var else 2
         Rk = np.empty((n, p, k))                                           # [gamma_hat_s, w_s(, K_s^{-1} psi_s)]
 
-        Z_next, dZ_next = np.empty((n, S)), np.empty((n, S, d))
+        Z_next = np.empty((n, S))
+        dZ_next = np.empty((n, S, d)) if grad else None
         if need_var:
             mu, H = np.empty((n, S)), np.empty((n, S))
-            dmu, dH = np.empty((n, S, d)), np.empty((n, S, d))
+            if grad:
+                dmu, dH = np.empty((n, S, d)), np.empty((n, S, d))
         for s in range(S):
             psi = self._nl_design_from_proj(lvl, proj_x, Z[:, [s]])       # (n, p)
             out = psi @ GW_list[s]                                         # (n, 2): [mu_s, Z_s]
@@ -1087,6 +1223,8 @@ class MF_RFF_bayes:
                     H[:, s], Rk[:, :, 2] = kinv_psi_from_factor(psi, V_list[s], Sigma_inv_l, h_prior_l)
                 else:
                     H[:, s], Rk[:, :, 2] = kinv_psi(psi, L_list[s], None, Sigma_inv_l)
+            if not grad:
+                continue
 
             # d/dx through u_s = omega_x x + omega_f f_std: with g = dphi/du contracted,
             # g @ omega = [g @ omega_x | g @ omega_f], and grad = g @ omega_x + (g @ omega_f) grad f_std.
