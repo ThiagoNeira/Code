@@ -191,7 +191,7 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
   - **Statistics:** regret per dataset, then paired tests across the 35 datasets. The many datasets give the statistical power that Perdikaris and PD1 lacked.
   - **Compute:** CPU only, one core and about 1–2 GB per job. About 23 h on the laptop with 7 workers (from the pilot's run times), so it runs on the university cluster: code from branch `bo-mf-rff`, `Data/lcbench/` copied separately (not in git), jobs split over a job array. The driver writes one JSON per job and skips finished ones, so array tasks can be resubmitted safely.
 - **Gate:** live training (stages A–D, on the university cluster) goes ahead only if MF-RFF MF-LogEI beats GP LogEI at equal cost across datasets.
-  - If it ties GP MF-LogEI, the surrogate adds nothing over the MF GP; report that.
+  - If MF-RFF ties the MF GP, the surrogate adds nothing over it; report that. The comparison is `rff_mfkg` vs `gp_mfkg`, the same criterion on both surrogates (GP MF-LogEI, the original reference, was removed after the first pilot).
   - If it loses, fix the criterion or the fidelity on this data first.
 
 **Postponed: live training (stages A–D), after stage P's gate**
