@@ -1,0 +1,608 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,tabularx}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\T}{^{\mathsf T}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\B}{\mathcal{B}}
+\newcommand{\IG}{\mathrm{IG}}
+\newcommand{\GammaD}{\mathrm{Gamma}}
+\newcommand{\NLML}{\mathrm{NLML}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\numberwithin{equation}{section}
+\setlength{\emergencystretch}{3em}
+
+\title{Design note: a length-scale hyperprior for \code{MF_RFF_bayes}\\
+(MAP instead of maximum-likelihood bandwidth tuning)}
+\author{Proposal for \code{model/MF_RFF_Bayes.py}, stage P2 of the testing roadmap}
+\date{3 December 2026, revised after the Gamma results}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+On LCBench (stage P2), MF-RFF predicts worse than BoTorch's multi-fidelity GP and is overconfident: its
+90\% intervals cover 62--78\% of held-out values against 86\% for the MF GP. A settings study traced
+this to the bandwidth tuning. With 8--22 target points in $d=7$ dimensions, maximum likelihood switches
+off 23--65\% of the inputs (very long length-scales), and the model then claims to know the output along
+those inputs. Restricting the bandwidths to the 90\% range of the MF GP's length-scale prior
+(variant \code{gp_box}) raised the coverage to 79--86\% and closed the single-level gap with the GP.
+This note proposes the principled version of that box: the MF GP's $\GammaD(3,6)$ prior on every input
+length-scale, added to the tuning objective as a negative log density, which turns maximum-likelihood
+tuning into MAP tuning. Nothing else in the model changes; the prior is off by default, so every
+existing result is reproduced exactly.
+
+\emph{Revision.} The $\GammaD(3,6)$ prior was implemented and failed the acceptance test: it fixes the
+coverage but makes the predictive mean significantly worse, because it pulls every length-scale to its
+mode $\ell=1/3$. Section~\ref{sec:revision} reports that result and adds a second candidate, BoTorch's
+dimension-scaled log-normal prior, now implemented as \code{bandwidth_prior='lognormal'}.
+\end{abstract}
+
+\section{Evidence that motivates the change}\label{sec:evidence}
+
+Stage P2 fits each model on 700 random BO-shaped subsets of the 35 LCBench datasets and scores the
+final validation balanced error of about 1900 held-out configurations per subset. Table~\ref{tab:evidence}
+summarizes the settings study (option~1). Medians over datasets of the mean over 10 repeats; ``small''
+and ``large'' are designs costing about 11 and 22 full trainings.
+
+\begin{table}[h]
+\centering\small\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{90\% coverage (target 0.90)} & \multicolumn{2}{c}{CRPS (lower is better)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Model, variant & target only & $L=2$ non-linear & target only & $L=2$ non-linear \\
+\midrule
+GP target only / MF GP (BoTorch)     & 0.71 / 0.74 & 0.86 / 0.86 & 0.136 / 0.106 & 0.109 / 0.092 \\
+MF-RFF baseline (current settings)   & 0.62 / 0.65 & 0.72 / 0.78 & 0.156 / 0.125 & 0.131 / 0.106 \\
+\quad 10 restarts                    & 0.56 / 0.63 & 0.70 / 0.78 & 0.156 / 0.126 & 0.123 / 0.100 \\
+\quad wiggly side capped (\code{narrow_eta})      & 0.54 / 0.62 & 0.68 / 0.81 & 0.159 / 0.127 & 0.122 / 0.098 \\
+\quad Mat\'ern 5/2                   & 0.66 / 0.69 & 0.76 / 0.79 & 0.144 / 0.132 & 0.127 / 0.104 \\
+\quad nugget floor $\log_{10}\lambda\ge-2$ & 0.64 / 0.71 & 0.76 / 0.81 & 0.146 / 0.124 & 0.122 / 0.102 \\
+\quad \textbf{MF GP prior range (\code{gp_box})} & \textbf{0.79 / 0.81} & \textbf{0.84 / 0.86} & 0.131 / 0.113 & 0.122 / 0.103 \\
+\bottomrule
+\end{tabular}
+\caption{Small / large designs. Only \code{gp_box}, which stops inputs from switching off, fixes the
+calibration. A better optimum of the likelihood (10 restarts) makes it slightly worse.}
+\label{tab:evidence}
+\end{table}
+
+Two further facts point at the length-scales. The two BoTorch GPs differ mainly in their length-scale
+priors, and their calibration differs accordingly: the MF GP, with $\ell\sim\GammaD(3,6)$, is calibrated,
+while the target-only \code{SingleTaskGP}, whose dimension-scaled log-normal prior favours very long
+length-scales (median $\ell\approx10.9$ at $d=7$), is overconfident like MF-RFF. Under \code{gp_box}, 42--58\%
+of the tuned bandwidths sit at the box's long-length-scale edge: the likelihood still wants to switch
+those inputs off, and a hard edge is a crude way to stop it.
+
+\section{Choice of hyperprior}\label{sec:choice}
+
+\paragraph{Decision.} An independent Gamma prior on every input length-scale, at every level, with the
+shape and rate of the MF GP's prior:
+\begin{equation}\label{eq:prior}
+  \ell_{l,j} \overset{\text{iid}}{\sim} \GammaD(\alpha,\beta),\qquad \alpha=3,\ \beta=6,
+  \qquad j=1,\dots,d,\quad l=0,\dots,L-1 .
+\end{equation}
+It is the default of BoTorch's \code{SingleTaskMultiFidelityGP} for the length-scales of its
+fidelity-independent Mat\'ern kernel (\code{LinearTruncatedFidelityKernel},
+\code{lengthscale_prior_unbiased}), checked in the installed BoTorch 0.18.1.
+The bandwidth of the lower-level output in non-linear links ($\eta_{l,f}$), the nugget $\lambda_l$ and the
+linear scaling $\rho_l$ keep their current treatment (Section~\ref{sec:notpenalized}).
+
+\paragraph{Why this prior.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item It is the prior of the model we are trying to match, and the only one of the three candidates
+      tested in P2 that came with good calibration (Table~\ref{tab:evidence}).
+\item Its 90\% range, $\ell\in[0.136,\,1.049]$ in the unit cube, is exactly the box of the
+      \code{gp_box} variant that fixed the coverage. The prior is that box with soft edges.
+\item It penalizes long length-scales exponentially and short ones only logarithmically
+      (Section~\ref{sec:shape}). That is the asymmetry P2 asks for: switching inputs off caused the
+      overconfidence, while capping the wiggly side (\code{narrow_eta}) did not help.
+\item The penalty is strictly convex in the optimizer's coordinates $\theta=\log_{10}\eta$, cheap
+      ($O(d)$) and has a closed-form gradient, so the existing optimizer is reused as is.
+\end{enumerate}
+
+\paragraph{Alternatives considered and rejected.}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Alternative & Reason for rejecting it \\
+\midrule
+Dimension-scaled log-normal on $\ell$ (BoTorch \code{SingleTaskGP}, Hvarfner et al.\ 2024) &
+  Median $\ell\approx10.9$ and 95\% quantile 188 at $d=7$: it favours exactly the long length-scales that
+  cause the overconfidence. The target-only GP that uses it has 71--74\% coverage. It is designed for
+  high-dimensional spaces; our HPO spaces have 4--7 dimensions. \emph{Revisited in
+  Section~\ref{sec:revision} after the Gamma prior failed.} \\
+Hard box (\code{gp_box}) &
+  Works, but non-smooth: 42--58\% of the fits end on its edge, and an input cannot become smoother even
+  when the data support it. Kept as a fallback and as the reference in P2. \\
+Prior on $\log\ell$ matched to $\GammaD(3,6)$ (Gaussian in $\theta$) &
+  Nearly equivalent, but symmetric in $\theta$: it would penalize short length-scales as hard as long
+  ones, which P2 gives no reason to do. \\
+Sparsity priors (half-Cauchy, horseshoe on $1/\ell$) &
+  They encourage switching inputs off: the opposite of what is needed. \\
+Prior on the nugget $\lambda$ only &
+  The nugget floor helped little (coverage $+0.02$ to $+0.04$); it does not address switched-off
+  inputs. Deferred: the same mechanism can add it later. \\
+Jeffreys prior on $\sigma^2$ &
+  Already in effect: $\sigma_l^2\sim\IG(10^{-6},10^{-6})$ is numerically the Jeffreys limit; switching
+  changes the tuning objective only by a constant. \\
+Full marginalization of the hyperparameters (MCMC) &
+  See Section~\ref{sec:tuning}: much more expensive and incompatible with the coupled-trajectory
+  machinery as it stands. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Mathematics}\label{sec:math}
+
+\subsection{Bandwidths and length-scales}
+Each level uses $m_l$ frequencies and the feature map
+\begin{equation}\label{eq:features}
+  \phi(x) = m_l^{-1/2}\bigl[\cos(\Omega x);\ \sin(\Omega x)\bigr]\in\R^{2m_l},\qquad
+  \Omega = B\,\operatorname{diag}\bigl(\sqrt{2\eta_1},\dots,\sqrt{2\eta_d}\bigr),
+\end{equation}
+where the rows of $B$ are draws from the unit-length-scale spectral density: $\N(0,I_d)$ for the Gaussian
+kernel, a multivariate $t_{2\nu}$ for Mat\'ern-$\nu$. In both cases
+$\phi(x)\T\phi(x')$ approximates the kernel with ARD length-scales
+\begin{equation}\label{eq:ell}
+  \ell_j = (2\eta_j)^{-1/2}, \qquad\text{e.g.}\quad
+  k_{\text{Gauss}}(x,x') = \exp\Bigl(-\sum_{j=1}^d \eta_j (x_j-x'_j)^2\Bigr)
+  = \exp\Bigl(-\sum_{j=1}^d \frac{(x_j-x'_j)^2}{2\ell_j^2}\Bigr).
+\end{equation}
+The optimizer works on $\theta_j=\log_{10}\eta_j$, so
+\begin{equation}\label{eq:ell-theta}
+  \ell(\theta_j) = 2^{-1/2}\,10^{-\theta_j/2},\qquad
+  \frac{d\ell}{d\theta_j} = -\tfrac{\ln 10}{2}\,\ell(\theta_j).
+\end{equation}
+The inputs live in the unit cube $[0,1]^d$ (all BO problems map their search space there), which is the
+scale on which the BoTorch prior is defined.
+
+\subsection{The current objective: the conjugate marginal likelihood}
+At level $l$, with $N_l$ points and centred outputs $y_l$, the model is
+\begin{equation}\label{eq:nig}
+  y_l = \Psi_l w_l + \varepsilon_l,\quad \varepsilon_l\sim\N(0,\sigma_l^2 I),\quad
+  w_l\mid\sigma_l^2\sim\N\bigl(\mu_l,\ \sigma_l^2\Lambda_l^{-1}\bigr),\quad
+  \sigma_l^2\sim\IG(a,b),
+\end{equation}
+with $a=b=10^{-6}$, $\Lambda_l=\operatorname{diag}(\lambda_l\mathbf 1_{2m_l}[,\,1/\tau])$ and design
+\begin{equation}\label{eq:design}
+  \Psi_l=\begin{cases}
+  \phi(X_0) & l=0,\\
+  \bigl[\phi(X_l),\ \hat f_{l-1}(X_l)\bigr] & \text{linear link},\\
+  \phi\bigl([X_l,\ (\hat f_{l-1}(X_l)-c_l)/s_l]\bigr) & \text{non-linear link (extra bandwidth } \eta_{l,f}),
+  \end{cases}
+\end{equation}
+where $\hat f_{l-1}$ is the plug-in posterior mean of the level below. The tuned hyperparameters are
+\begin{equation}\label{eq:theta}
+  \theta_l = \bigl(\theta_{l,1},\dots,\theta_{l,d},\ [\theta_{l,f}],\ \theta_{l,\lambda}\bigr),\qquad
+  \theta_{l,j}=\log_{10}\eta_{l,j},\ \theta_{l,f}=\log_{10}\eta_{l,f},\ \theta_{l,\lambda}=\log_{10}\lambda_l .
+\end{equation}
+Integrating out $w_l$ and $\sigma_l^2$ gives the negative log marginal likelihood (dual form, $p_l>N_l$)
+\begin{align}
+  M_l(\theta_l) &= I_{N_l} + \Psi_l\Lambda_l^{-1}\Psi_l\T, \qquad
+  Q_l(\theta_l) = (y_l-\Psi_l\mu_l)\T M_l^{-1}(y_l-\Psi_l\mu_l), \label{eq:MQ}\\
+  \NLML_l(\theta_l) &= \log\Gamma(a) - a\log b + a_N\log b_N - \log\Gamma(a_N)
+     + \tfrac{N_l}{2}\log 2\pi + \tfrac12\log\lvert M_l\rvert, \label{eq:nlml}
+\end{align}
+with $a_N=a+N_l/2$ and $b_N=b+Q_l/2$. Today each level is tuned by maximum likelihood over a box $\B_l$:
+\begin{equation}\label{eq:ml}
+  \hat\theta_l^{\,\mathrm{ML}} = \argmin_{\theta_l\in\B_l}\ \NLML_l(\theta_l),
+\end{equation}
+sequentially for $l=0,\dots,L-1$, with the generic box
+$\theta_{l,j}\in[-2-\log_{10}d,\ \log_{10}5000-\log_{10}d]$ ($\approx[-2.85,\,2.85]$ at $d=7$, i.e.\
+$\ell\in[0.026,\,18.7]$), $\theta_{l,f}\in[-2,\log_{10}500]$ and $\theta_{l,\lambda}\in[-8,0]$.
+
+\subsection{The prior and the MAP objective}
+The Gamma density of a length-scale is
+\begin{equation}\label{eq:gamma}
+  p(\ell\mid\alpha,\beta) = \frac{\beta^\alpha}{\Gamma(\alpha)}\,\ell^{\alpha-1}e^{-\beta\ell},
+\end{equation}
+with, for $\alpha=3$ and $\beta=6$,
+$\mathbb E[\ell]=\alpha/\beta=0.5$, mode $(\alpha-1)/\beta=1/3$, and 5\% and 95\% quantiles $0.136$ and $1.049$.
+The penalty is the negative log prior of the $d$ input length-scales, evaluated through
+\eqref{eq:ell-theta}:
+\begin{equation}\label{eq:penalty}
+  R(\theta_{l,1:d}) = -\sum_{j=1}^d \log p\bigl(\ell(\theta_{l,j})\mid\alpha,\beta\bigr)
+  = \sum_{j=1}^d\Bigl[\beta\,\ell(\theta_{l,j}) - (\alpha-1)\log\ell(\theta_{l,j})\Bigr]
+    + d\bigl(\log\Gamma(\alpha)-\alpha\log\beta\bigr).
+\end{equation}
+The tuning objective becomes the negative log posterior of the hyperparameters, up to a constant
+(flat priors on $\theta_{l,f}$ and $\theta_{l,\lambda}$ inside their boxes):
+\begin{equation}\label{eq:map}
+  J_l(\theta_l) = \NLML_l(\theta_l) + R(\theta_{l,1:d}),\qquad
+  \hat\theta_l^{\,\mathrm{MAP}} = \argmin_{\theta_l\in\B_l}\ J_l(\theta_l).
+\end{equation}
+With the prior off, $R\equiv0$ and \eqref{eq:map} is \eqref{eq:ml}.
+
+\paragraph{Gradient.} By \eqref{eq:ell-theta},
+\begin{equation}\label{eq:grad}
+  \frac{\partial J_l}{\partial\theta_{l,j}} = \frac{\partial\NLML_l}{\partial\theta_{l,j}}
+     + \frac{\ln10}{2}\Bigl[(\alpha-1) - \beta\,\ell(\theta_{l,j})\Bigr]\quad (j\le d),
+  \qquad
+  \frac{\partial J_l}{\partial\theta_{l,k}} = \frac{\partial\NLML_l}{\partial\theta_{l,k}}\quad
+  (k\in\{f,\lambda\}),
+\end{equation}
+where $\partial\NLML_l/\partial\theta$ is the existing analytic gradient in $\log_{10}$ units.
+
+\paragraph{Curvature.}
+\begin{equation}\label{eq:curv}
+  \frac{\partial^2 R}{\partial\theta_{l,j}^2} = \frac{(\ln10)^2}{4}\,\beta\,\ell(\theta_{l,j}) > 0,
+\end{equation}
+so $R$ is strictly convex in $\theta$ with its minimum at
+$\theta^\star=\log_{10}\!\bigl(\beta^2/(2(\alpha-1)^2)\bigr)=\log_{10}4.5\approx0.653$ ($\ell=1/3$).
+
+\subsection{Shape of the penalty}\label{sec:shape}
+\begin{equation}\label{eq:tails}
+  R(\theta)-R(\theta^\star)\ \approx\
+  \begin{cases}
+   \beta\,2^{-1/2}\,10^{-\theta/2} & \theta\to-\infty\quad(\ell\to\infty,\ \text{exponential}),\\[2pt]
+   (\alpha-1)\tfrac{\ln10}{2}\,\theta = 2.30\,\theta & \theta\to+\infty\quad(\ell\to0,\ \text{linear}).
+  \end{cases}
+\end{equation}
+Per input ($\alpha=3$, $\beta=6$):
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+$\theta=\log_{10}\eta$ & $-2.85$ & $-2$ & $-1$ & $-0.34$ & $0$ & $0.65$ & $1.43$ & $2$ & $2.85$\\
+$\ell$                 & 18.7 & 7.07 & 2.24 & 1.05 & 0.71 & 0.33 & 0.136 & 0.071 & 0.026\\
+$R-R(\theta^\star)$ (nats) & 102.2 & 34.3 & 7.6 & 2.0 & 0.7 & 0 & 0.6 & 1.5 & 3.2\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Switching an input off (the lower box edge) costs about 102 nats, so it effectively never happens; a
+very wiggly input costs only about 3 nats, so the data can still ask for it.
+
+\subsection{What is not penalized}\label{sec:notpenalized}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item $\theta_{l,f}$, the bandwidth of the standardized lower-level output in non-linear links: it is not
+      a unit-cube input and the MF GP has no counterpart. In P2 it sits on a box edge in only 4--12\% of fits.
+\item $\theta_{l,\lambda}$, the nugget: deferred (Section~\ref{sec:choice}).
+\item $\rho_l$, the linear scaling: already has the Gaussian prior $\N(0,\tau)$, $\tau=10^5$, inside $\Lambda_l$.
+\item $\sigma_l^2$ and $w_l$: integrated out exactly, as now.
+\end{itemize}
+
+\paragraph{Parameterization remark.} A MAP estimate depends on the coordinates in which the density is
+maximized. Equation~\eqref{eq:penalty} evaluates the density of $\ell$ without the Jacobian of
+$\theta\mapsto\ell$, which is what GPyTorch does when it adds \code{prior.log_prob(lengthscale)} to the
+marginal likelihood. The density of $\theta$ itself would add $-\log\lvert d\ell/d\theta\rvert$, i.e.\
+replace $\alpha-1$ by $\alpha$ in \eqref{eq:penalty}--\eqref{eq:grad} and move the mode to $\ell=0.5$. We
+follow GPyTorch, so that MF-RFF and the MF GP are regularized in the same way.
+
+\section{Integration into the code}\label{sec:integration}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}p{3.2cm}Xl@{}}
+\toprule
+Equation & Computed by & Change \\
+\midrule
+\eqref{eq:features} $\Omega$, $\phi$ & \code{scale_frequencies}, \code{phi} (\code{features_full.py}) & none\\
+\eqref{eq:nig} $\Lambda_l$ & \code{MF_RFF_bayes._prec_vector} & none\\
+\eqref{eq:design} $\Psi_l$, $\hat f_{l-1}$ & closures \code{obj0}, \code{obj_l} and \code{predict_plugin} in \code{_tune_all_levels} & none\\
+\eqref{eq:MQ} $M_l$, $Q_l$ & \code{_dual_cholesky} (\code{rff_linear_algebra.py}) & none\\
+\eqref{eq:nlml} $\NLML_l$ and its gradient & \code{score_bayes}, \code{score_bayes_with_grad}, via \code{MF_RFF_bayes._eval_nlml} & none\\
+\eqref{eq:ell-theta}, \eqref{eq:penalty}, \eqref{eq:grad} (prior part) & new \code{_lengthscale_gamma_penalty(theta_x, shape, rate, grad)} in \code{MF_RFF_Bayes.py} & \textbf{new}\\
+\eqref{eq:map} $J_l$ and $\nabla J_l$ & closures \code{obj0} (level 0) and \code{obj_l} (levels $\ge1$) in \code{_tune_all_levels} & \textbf{add $R$}\\
+\eqref{eq:map} $\argmin$ over $\B_l$ & \code{_multistart_lbfgsb} (LHS screen + L-BFGS-B) & none\\
+Posterior, trajectories, prediction & \code{_fit_posteriors}, \code{predict}, \code{*_grad} methods & none\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The prior only moves $\hat\theta_l$; once the hyperparameters are fixed, the conjugate posterior, the
+$S$ coupled trajectories and every predictive quantity are computed exactly as now. Algorithm~\ref{alg:tune}
+shows the tuning loop with the single new step.
+
+\begin{algorithm}[h]
+\caption{\code{_tune_all_levels} with the hyperprior (new step marked $\star$)}\label{alg:tune}
+\begin{algorithmic}[1]
+\For{$l=0,\dots,L-1$}
+  \State build $\B_l$ (bandwidth box, $[\theta_{l,f}]$ box, nugget box) as now
+  \If{$l\ge1$} $\hat f_{l-1}(X_l)\gets$ \code{predict_plugin}$(l-1,X_l)$ \EndIf
+  \State define $J_l(\theta)$:
+  \State \quad $\Omega\gets$ \code{scale_frequencies}$(B_l,10^{\theta_{1:n_\eta}})$;\
+         $\Lambda_l\gets$ \code{_prec_vector}$(l,10^{\theta_\lambda})$;\ build $\Psi_l$ \eqref{eq:design}
+  \State \quad $(v,g)\gets$ \code{_eval_nlml}$(\Psi_l,y_l,\dots)$ \Comment{\eqref{eq:nlml}, unchanged}
+  \State \quad $\star$\ \textbf{if} prior on: $(r,g_r)\gets$ \code{_lengthscale_gamma_penalty}$(\theta_{1:d},\alpha,\beta)$;\
+         $v\gets v+r$;\ $g_{1:d}\gets g_{1:d}+g_r$ \Comment{\eqref{eq:penalty}, \eqref{eq:grad}}
+  \State \quad \Return $(v,g)$
+  \State $\hat\theta_l\gets$ \code{_multistart_lbfgsb}$(J_l,\B_l,\dots)$ \Comment{\eqref{eq:map}}
+  \State store $\eta_l=10^{\hat\theta_{l,1:n_\eta}}$, $\lambda_l=10^{\hat\theta_{l,\lambda}}$, $\Omega_l$; plug-in weights for level $l+1$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+Index bookkeeping in \code{obj_l}: the penalty always applies to the first $d$ entries of $\theta$.
+For a linear link $\theta=(\theta_{1:d},\theta_\lambda)$; for a non-linear link
+$\theta=(\theta_{1:d},\theta_f,\theta_\lambda)$, so $\theta_f$ (entry $d+1$) is skipped. With
+\code{tune_nugget=False} the last entry is absent; nothing else changes.
+
+\section{Planned changes, file by file}\label{sec:changes}
+
+\paragraph{\code{model/MF_RFF_Bayes.py}} (the only change to the model)
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item New module-level function \code{_lengthscale_gamma_penalty(theta_x, shape, rate, grad)} returning
+      $R$ from \eqref{eq:penalty} and, if asked, its gradient from \eqref{eq:grad}.
+      Constants included, so $R$ equals $-\sum_j\log p(\ell_j)$ exactly.
+\item New constructor argument \code{bandwidth_prior=None}. Accepted values: \code{None} (off, the default),
+      \code{'gamma'} (meaning $\alpha=3$, $\beta=6$) or a pair \code{(shape, rate)}. Validation:
+      $\alpha>1$ (so the penalty has an interior minimum in $\theta$) and $\beta>0$. Stored as
+      \code{self.bandwidth_prior}, either \code{None} or \code{(alpha, beta)}. One prior for all levels and inputs.
+\item In \code{_tune_all_levels}: \code{obj0} and \code{obj_l} add $R$ and its gradient to the
+      \code{_eval_nlml} output when the prior is on (Algorithm~\ref{alg:tune}). Both the value-only path
+      (used by the LHS screen) and the value-and-gradient path (used by L-BFGS-B) go through the same closures,
+      so the screen and the local searches see the same objective.
+\item Docstrings: the constructor (new argument), \code{_tune_all_levels} (MAP when the prior is on).
+\end{enumerate}
+No change to \code{rff_linear_algebra.py}, \code{features_full.py}, the posterior, the trajectories or
+\code{predict}.
+
+\paragraph{\code{bo_experiments/bo_test.py}} (phase~1, model checks)
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item[R1] \code{_lengthscale_gamma_penalty} against \code{scipy.stats.gamma.logpdf} (value, relative error
+      $\le10^{-12}$) and against central finite differences (gradient, relative error $\le10^{-6}$).
+\item[R2] Default off: a fit with \code{bandwidth_prior=None} gives the same $\hat\eta_l$, $\hat\lambda_l$
+      and predictive mean as a fit without the argument (exact equality).
+\item[R3] Optimizer sanity: with the prior on, $J_l(\hat\theta_l^{\,\mathrm{MAP}})\le J_l(\hat\theta_l^{\,\mathrm{ML}})$
+      at every level, $J_l$ recomputed from \code{score_bayes} and the penalty.
+\end{enumerate}
+
+\paragraph{\code{bo_experiments/lcbench_surrogate.py}} Two new entries in \code{VARIANTS}:
+\code{prior_gamma} (\code{bandwidth_prior=(3.0, 6.0)}, Gaussian kernel, generic box) and
+\code{prior_gamma_matern52} (the same with \code{kernel='matern52'}), run on the same 700 subsets and
+compared with \code{gp_box}, \code{gp_box_matern52} and the MF GP.
+
+\paragraph{Unchanged until the P2 decision.} \code{bo_experiments/bo_settings.py} (the BO model settings)
+and ``Settled choices'' in \code{bo/CLAUDE.md}. If the prior passes the criteria below, adding
+\code{bandwidth_prior=(3, 6)} to \code{BAYES_BO} is a separate proposal.
+
+\paragraph{Documentation.} \code{Python/CLAUDE.md}, model section: the new argument in the
+hyperparameter table and MAP tuning in the description of \code{_tune_all_levels}. \code{bo/CLAUDE.md}:
+the P2 and settings-study results, and the outcome of the prior variants.
+
+\section{The existing hyperparameter optimization}\label{sec:tuning}
+
+\paragraph{Decision: keep the optimizer, change only the objective.} The sequential per-level tuning,
+the boxes, the LHS screen, the multi-start L-BFGS-B with analytic gradients and the plug-in
+$\hat f_{l-1}$ all stay. Only the function being minimized changes, from \eqref{eq:ml} to \eqref{eq:map}.
+
+\paragraph{Why keep it.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item The diagnosed problem is the objective, not the search. Ten restarts instead of five found
+      better likelihood optima and made the calibration slightly worse (Table~\ref{tab:evidence}).
+\item The penalty is smooth, convex in $\theta$ and $O(d)$ to evaluate, with an exact gradient
+      \eqref{eq:grad}: L-BFGS-B handles it with no tuning, and the cost of a fit does not change measurably.
+\item Results stay comparable: with the prior off the code path is identical, and with it on the only
+      difference from the baseline is $R$.
+\item The boxes remain as safety bounds. With the prior on, the long-length-scale side of the generic box is
+      unreachable in practice ($R(-2.85)-R(\theta^\star)\approx102$ nats); LHS screen points there are
+      discarded by their value. No change to the screen is needed.
+\end{enumerate}
+
+\paragraph{Replacements considered and rejected.}
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item \emph{Full marginalization of $\theta$} (slice sampling or HMC, as in Snoek et al.\ 2012). It would
+      also address plug-in overconfidence, but each hyperparameter sample needs its own posterior and $S$
+      coupled trajectories, multiplying fit and prediction costs by the number of samples, and the
+      sequential multi-level structure would have to be redesigned. A possible later step if MAP is not enough.
+\item \emph{Leave-one-out or other predictive objectives.} No evidence that they prevent inputs from
+      switching off, and their gradients are more expensive.
+\item \emph{Joint tuning of all levels.} Unrelated to the diagnosed problem, and it would break the
+      sequential structure and its plug-in conditioning.
+\item \emph{Monte Carlo over $\hat f_{l-1}$ in tuning} (instead of the plug-in mean). Consistent with
+      prediction, but not the cause here: the most overconfident model has a single level, and in the
+      LCBench prefix designs the lower level is observed at every upper-level point.
+\end{itemize}
+
+\section{Validation plan and acceptance criteria}\label{sec:validation}
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \code{bo_test} phases 1--3 in \code{mfrff_gpu}: all existing checks give the same results as before
+      (prior off by default) and R1--R3 pass.
+\item P2 with \code{prior_gamma} and \code{prior_gamma_matern52}, paired with \code{gp_box} on the same
+      700 subsets. The prior is adopted as the proposed BO setting if, for the target-only and $L=2$ models:
+      \begin{itemize}[itemsep=0pt]
+      \item 90\% coverage at least that of \code{gp_box} minus 0.02;
+      \item CRPS not significantly worse than \code{gp_box} (paired Wilcoxon over the 35 datasets);
+      \item fewer bandwidths on a box edge than \code{gp_box} (42--58\%).
+      \end{itemize}
+\item If it passes, a separate proposal to add it to \code{BAYES_BO} and update ``Settled choices'',
+      then stage P3/P4 with it.
+\end{enumerate}
+
+\paragraph{Risks.}
+(i)~The $\GammaD(3,6)$ prior assumes unit-cube inputs and few dimensions; in high dimensions it implies
+very rough functions (the argument of Hvarfner et al.\ 2024). Our HPO spaces have 4--7 dimensions.
+(ii)~A truly irrelevant input can no longer switch off, so its contribution adds some predictive variance;
+for BO this errs on the side of exploration. (iii)~Nothing changes unless the argument is set.
+
+\section{Revision: the Gamma result and a log-normal prior}\label{sec:revision}
+
+\subsection{Result of the $\GammaD(3,6)$ prior}
+Both variants ran on the same 700 subsets as \code{gp_box}. Table~\ref{tab:gamma} gives the medians
+over datasets (small / large designs).
+
+\begin{table}[ht]
+\centering\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{90\% coverage} & \multicolumn{2}{c}{CRPS} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Variant & target only & $L=2$ non-linear & target only & $L=2$ non-linear \\
+\midrule
+GP target only / MF GP (BoTorch) & 0.71 / 0.74 & 0.86 / 0.86 & 0.136 / 0.106 & 0.109 / 0.092 \\
+\code{gp_box}                     & 0.79 / 0.81 & 0.84 / 0.86 & 0.131 / 0.113 & 0.122 / 0.103 \\
+\code{gp_box_matern52}            & 0.83 / 0.84 & 0.85 / 0.87 & 0.125 / 0.114 & 0.119 / 0.105 \\
+\code{prior_gamma}                & 0.87 / 0.87 & 0.87 / 0.88 & 0.128 / 0.120 & 0.130 / 0.123 \\
+\code{prior_gamma_matern52}       & 0.87 / 0.87 & 0.86 / 0.87 & 0.128 / 0.122 & 0.129 / 0.125 \\
+\bottomrule
+\end{tabular}
+\caption{The Gamma prior against the hard box. Coverage passes; CRPS fails.}
+\label{tab:gamma}
+\end{table}
+
+Against the acceptance criteria of Section~\ref{sec:validation}:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item \emph{Coverage:} passes, $+0.01$ to $+0.07$ over \code{gp_box}.
+\item \emph{Box edges:} passes, 0\% of the input bandwidths (42--58\% under \code{gp_box}).
+\item \emph{CRPS:} fails. It is significantly worse than \code{gp_box} for the target-only, linear and
+      non-linear models at both sizes (paired Wilcoxon, $p<0.02$; non-linear: $+0.020$, better on only 1--3
+      of 35 datasets). The error on the best configurations ($\mathrm{rmse}_{\mathrm{top}}$) is worse too.
+\end{itemize}
+
+\paragraph{Cause.} With 11--22 target points in $d=7$ dimensions the NLML is nearly flat in $\theta$, so
+the prior's mode decides. Median tuned level-0 length-scale of the target-only model:
+\begin{equation}\label{eq:ell-medians}
+  \operatorname{med}\hat\ell = 2.35\ (\text{ML}),\qquad 1.05\ (\code{gp_box},\ \text{its edge}),\qquad
+  0.36\text{--}0.38\ (\GammaD(3,6)).
+\end{equation}
+Moving one input from $\ell=1/3$ to $\ell\approx1$ costs only about 2 nats (Section~\ref{sec:shape}), but
+the cost adds over inputs:
+\begin{equation}\label{eq:sum-cost}
+  \sum_{j=1}^{7}\bigl[R(\theta_{1.05})-R(\theta^\star)\bigr]\approx 7\times2.0 = 14\ \text{nats}.
+\end{equation}
+The small designs cannot pay that, so every input is forced wiggly. That widens the intervals (better
+coverage) but makes the mean noisier (worse CRPS). The data ask for $\ell\approx0.5$--$2$, longer than the
+Gamma mode and shorter than the switched-off inputs of maximum likelihood.
+
+\subsection{The log-normal prior}
+BoTorch's \code{SingleTaskGP} uses the dimension-scaled log-normal prior of Hvarfner et al.\ (2024):
+\begin{equation}\label{eq:lognormal}
+  \log\ell_{l,j}\overset{\text{iid}}{\sim}\N(\mu_d,\varsigma^2),\qquad
+  \mu_d=\sqrt2+\tfrac12\log d,\quad \varsigma=\sqrt3,
+\end{equation}
+so at $d=7$: $\mu_7=2.387$, median $e^{\mu_7}=10.9$, 5\% and 95\% quantiles $0.63$ and $188$. The density
+of $\ell$ is
+\begin{equation}\label{eq:lognormal-density}
+  p(\ell\mid\mu,\varsigma) = \frac{1}{\ell\,\varsigma\sqrt{2\pi}}
+  \exp\Bigl(-\frac{(\log\ell-\mu)^2}{2\varsigma^2}\Bigr).
+\end{equation}
+
+\paragraph{Penalty, gradient and curvature.} With $u_j=\log\ell(\theta_{l,j})=-\tfrac12\log2-\tfrac{\ln10}{2}\theta_{l,j}$
+from \eqref{eq:ell-theta}, and again evaluated in $\ell$ without the Jacobian (GPyTorch convention):
+\begin{align}
+  R_{\mathrm{LN}}(\theta_{l,1:d}) &= \sum_{j=1}^d\Bigl[u_j + \frac{(u_j-\mu)^2}{2\varsigma^2}\Bigr]
+     + d\log\bigl(\varsigma\sqrt{2\pi}\bigr), \label{eq:ln-penalty}\\
+  \frac{\partial R_{\mathrm{LN}}}{\partial\theta_{l,j}} &= -\frac{\ln10}{2}\Bigl[1+\frac{u_j-\mu}{\varsigma^2}\Bigr],
+  \qquad
+  \frac{\partial^2 R_{\mathrm{LN}}}{\partial\theta_{l,j}^2} = \frac{(\ln10)^2}{4\varsigma^2}=0.44 . \label{eq:ln-grad}
+\end{align}
+$R_{\mathrm{LN}}$ is a convex quadratic in $\theta$. Its minimum is at the mode of $p(\ell)$,
+\begin{equation}\label{eq:ln-mode}
+  \ell^\star=e^{\mu-\varsigma^2}=0.54,\qquad \theta^\star=\log_{10}\bigl(1/(2\ell^{\star2})\bigr)=0.23
+  \qquad(d=7),
+\end{equation}
+inside the range the data ask for. The MAP objective is \eqref{eq:map} with $R_{\mathrm{LN}}$ in place of $R$.
+
+\paragraph{Shape.} Per input at $d=7$, compared with the Gamma penalty:
+
+\begin{center}\small\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+$\theta=\log_{10}\eta$ & $-2.85$ & $-2$ & $-1$ & $-0.34$ & $0$ & $0.23$ & $0.65$ & $1.43$ & $2$ & $2.85$\\
+$\ell$                 & 18.7 & 7.07 & 2.24 & 1.05 & 0.71 & 0.54 & 0.33 & 0.136 & 0.071 & 0.026\\
+$R_{\mathrm{LN}}-R_{\mathrm{LN}}(\theta^\star)$ (nats) & 2.1 & 1.1 & 0.33 & 0.07 & 0.01 & 0 & 0.04 & 0.32 & 0.69 & 1.5\\
+$R_{\GammaD}-R_{\GammaD}(\theta^\star)$ (nats) & 102.2 & 34.3 & 7.6 & 2.0 & 0.7 & 0.3 & 0 & 0.6 & 1.5 & 3.2\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two priors are opposite extremes. The Gamma prior makes switching an input off almost impossible
+(102 nats); the log-normal prior costs at most 2.1 nats per input anywhere in the box. It is a gentle,
+symmetric pull toward $\ell\approx0.5$--$1$ that the data can override.
+
+\paragraph{Expected outcome.} Honestly uncertain. In favour: the mode lies where the data want the
+length-scales, so the mean should recover the accuracy of \code{gp_box} or better. Against: switching an
+input off is cheap again, so some of the baseline's overconfidence may return, as in the target-only
+\code{SingleTaskGP} that uses this prior (coverage 0.71--0.74). If the log-normal prior fixes the mean but
+not the coverage, the next candidate is a prior between the two, with its mode near $\ell\approx0.5$--$1$
+and a steeper long-length-scale tail, such as a Gamma with mean about 1.
+
+\subsection{Code changes for the log-normal prior}
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item \code{model/MF_RFF_Bayes.py}: new module-level \code{_lengthscale_lognormal_penalty(theta_x, mu, sigma, grad)}
+      computing \eqref{eq:ln-penalty}--\eqref{eq:ln-grad}, and a table \code{_PRIOR_PENALTIES} mapping
+      \code{'gamma'} and \code{'lognormal'} to the two penalty functions.
+\item \code{bandwidth_prior} now also accepts \code{'lognormal'} (meaning $\mu_d$ and $\varsigma$ of
+      \eqref{eq:lognormal} at the model's $d$) and \code{('lognormal', mu, sigma)}; the Gamma forms
+      \code{'gamma'}, \code{(shape, rate)} and \code{('gamma', shape, rate)} are unchanged. The value is parsed by
+      the static method \code{_parse_bandwidth_prior} and stored as \code{(kind, p1, p2)}.
+      \code{_add_bandwidth_prior} looks up the penalty by \code{kind}; nothing else changes.
+\item \code{bo_test} R1 also checks that \code{'lognormal'} gives $\mu_7=\sqrt2+\tfrac12\log7$ and
+      $\varsigma=\sqrt3$, the penalty against \code{scipy.stats.lognorm.logpdf} ($1.3\times10^{-16}$) and its
+      gradient against central differences ($2.1\times10^{-9}$). Phase~1: 92/92 checks pass.
+\item \code{lcbench_surrogate.py}: variants \code{prior_lognormal} and \code{prior_lognormal_matern52},
+      on the same 700 subsets and judged by the same criteria (Section~\ref{sec:validation}).
+\end{itemize}
+
+\subsection{Log-normal result}
+Same 700 subsets; medians over datasets, small / large designs.
+
+\begin{table}[ht]
+\centering\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+$L=2$ non-linear model & CRPS & 90\% coverage & $\mathrm{rmse}_{\mathrm{top}}$ & regret \\
+\midrule
+MF GP (BoTorch)              & 0.109 / 0.092 & 0.86 / 0.86 & 0.204 / 0.163 & 0.034 / 0.026 \\
+baseline (ML)                & 0.131 / 0.106 & 0.72 / 0.78 & 0.227 / 0.185 & 0.054 / 0.046 \\
+\code{gp_box}                & 0.122 / 0.103 & 0.84 / 0.86 & 0.235 / 0.184 & 0.055 / 0.041 \\
+\code{gp_box_matern52}       & 0.119 / 0.105 & 0.85 / 0.87 & 0.250 / 0.194 & 0.050 / 0.038 \\
+\code{prior_gamma}           & 0.130 / 0.123 & 0.87 / 0.88 & 0.273 / 0.236 & 0.071 / 0.051 \\
+\code{prior_lognormal}       & 0.115 / 0.098 & 0.81 / 0.80 & 0.208 / 0.173 & 0.047 / 0.033 \\
+\code{prior_lognormal_matern52} & 0.123 / 0.100 & 0.83 / 0.81 & 0.236 / 0.170 & 0.058 / 0.040 \\
+\bottomrule
+\end{tabular}
+\caption{The log-normal prior gives the best mean of any MF-RFF variant but loses coverage.}
+\label{tab:lognormal}
+\end{table}
+
+Against the acceptance criteria (Section~\ref{sec:validation}), \code{prior_lognormal} versus \code{gp_box}:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item \emph{Coverage:} fails. It is 0.04--0.10 lower for all three models at both sizes ($p<0.001$);
+      target-only 0.73 / 0.71, linear 0.77 / 0.77.
+\item \emph{CRPS:} ties for the non-linear model; significantly worse for target-only and linear
+      ($+0.002$ to $+0.008$).
+\item \emph{Box edges:} passes. No input bandwidth is on a bound and none reaches the switched-off end of
+      the box; the median level-0 $\hat\ell$ is $0.9$--$1.0$, with 95\% below $4$--$6$.
+\end{itemize}
+Against the baseline it is better on almost every dataset for every metric. The non-linear model beats
+\code{gp_box_matern52} on CRPS (30 / 25 of 35 datasets) and $\mathrm{rmse}_{\mathrm{top}}$ (28 / 26),
+but still loses to the MF GP on CRPS (3 / 7 of 35). Mat\'ern 5/2 raises coverage by only 0.01--0.04 and
+worsens the mean slightly.
+
+\paragraph{What the two priors show together.} Across the four calibrated settings there is a single
+trade-off: shorter length-scales (Gamma, $\hat\ell\approx0.4$) give good coverage and a poor mean, longer ones
+(log-normal, $\hat\ell\approx1$) a good mean and poor coverage, and the boxes sit in between. Under the log-normal
+prior the coverage is low even though no input is switched off, so switched-off inputs are not the whole
+cause of the overconfidence. The MF GP achieves both at once, which points at MF-RFF's predictive variance
+for a given length-scale. One hypothesis, not yet tested: with $N=11$ target points the default number of
+frequencies is very small, so the finite feature space cannot express uncertainty along directions it does
+not span. The \code{m300} variant did not fix calibration under maximum likelihood, but it has not been
+combined with a prior.
+
+Neither prior is adopted; \code{bandwidth_prior} stays off by default.
+
+\begin{thebibliography}{9}\small
+\bibitem{botorch} M.~Balandat et al. BoTorch: a framework for efficient Monte-Carlo Bayesian optimization.
+  \emph{NeurIPS}, 2020.
+\bibitem{hvarfner} C.~Hvarfner, E.~O.~Hellsten, L.~Nardi. Vanilla Bayesian optimization performs great in
+  high dimensions. \emph{ICML}, 2024.
+\bibitem{rahimi} A.~Rahimi, B.~Recht. Random features for large-scale kernel machines. \emph{NeurIPS}, 2007.
+\bibitem{snoek} J.~Snoek, H.~Larochelle, R.~P.~Adams. Practical Bayesian optimization of machine learning
+  algorithms. \emph{NeurIPS}, 2012.
+\end{thebibliography}
+
+\end{document}

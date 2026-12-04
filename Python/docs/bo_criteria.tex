@@ -1,0 +1,456 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,tabularx}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\T}{^{\mathsf T}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\X}{\mathcal{X}}
+\newcommand{\D}{\mathcal{D}}
+\newcommand{\Cst}{\mathcal{C}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\sbar}{\bar\sigma}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Cov}{Cov}
+\DeclareMathOperator{\Corr}{Corr}
+\DeclareMathOperator{\erfcx}{erfcx}
+\DeclareMathOperator{\LSE}{logsumexp}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\numberwithin{equation}{section}
+\setlength{\emergencystretch}{3em}
+
+\title{Multi-fidelity Bayesian optimisation with the Bayesian RFF model:\\
+expected improvement, log expected improvement and augmented expected improvement}
+\author{Description of \code{bo/}}
+\date{2 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent The multi-fidelity Bayesian random-Fourier-feature model (MF-RFF) is used as the surrogate of a
+Bayesian optimisation (BO) loop that minimises an expensive target function using cheaper, correlated
+fidelity levels. This note describes how the loop works: the quantities the surrogate supplies, the
+incumbent and the recommendation, the acquisition functions --- expected improvement (EI), log
+expected improvement (LogEI), and the augmented EI that turns them into multi-fidelity criteria ---
+their exact gradients, the numerically
+stable evaluation of each, the rule that chooses the fidelity level, and how the criteria are maximised.
+It closes with the approximations involved.
+\end{abstract}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+
+%======================================================================
+\section{Problem}
+
+\subsection{Levels, costs and the goal}
+Fidelity levels are $\ell=0,\dots,L-1$, with $0$ the cheapest and $T:=L-1$ the target. An evaluation of
+level $\ell$ at $x$ returns a noisy observation
+\begin{equation}
+  y_\ell(x)=f_\ell(x)+\varepsilon_\ell,\qquad \varepsilon_\ell\sim\N(0,\sigma_\ell^2),
+\end{equation}
+independent across evaluations and levels, and costs $c_\ell$. The goal is
+\begin{equation}
+  x^\ast=\argmin_{x\in\X} f_T(x)
+\end{equation}
+over a box $\X$, with the total cost of all evaluations, initial design included, at most a budget $B$.
+The levels below the target are only useful through what they reveal about $f_T$.
+
+\subsection{Cost modes}
+What one evaluation observes, and what it costs, depends on how the fidelities are produced:
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+mode & observes & run cost $\Cst_\ell$\\
+\midrule
+single (independent runs) & $y_\ell(x)$ & $c_\ell$\\
+nested (a run at every level up to $\ell$) & $y_0(x),\dots,y_\ell(x)$ & $c_0+\dots+c_\ell$\\
+prefix (checkpoints of one run) & $y_0(x),\dots,y_\ell(x)$ & $c_\ell$\\
+\bottomrule
+\end{tabular}
+\end{center}
+Single mode matches non-nested designs and is the setting of every formula below.
+
+\subsection{Coordinates and output transform}
+The surrogate and the optimiser work on the unit cube. A search space maps a unit coordinate
+$u\in[0,1]$ to a value $v$ of each parameter:
+\begin{equation}
+  v=\begin{cases}
+  v_{\rm lo}+u\,(v_{\rm hi}-v_{\rm lo}) & \text{linear},\\
+  \exp\{\log v_{\rm lo}+u(\log v_{\rm hi}-\log v_{\rm lo})\} & \text{log scale (learning rates, weight decay)},\\
+  \operatorname{round}(\cdot) \text{ of either} & \text{integer},\\
+  b^{\operatorname{round}(k_{\rm lo}+u(k_{\rm hi}-k_{\rm lo}))} & \text{powers of } b \text{ (batch sizes)}.
+  \end{cases}
+\end{equation}
+Discrete parameters are handled by relaxation: the criteria are maximised over the continuous cube, the
+result $u$ is snapped to the nearest grid point $\pi(u)$, and the grid points bracketing $u$ (every
+floor/ceil combination of the discrete coordinates) are rescored.
+
+The surrogate is fitted to $t=g(y)$ with one monotone increasing map $g$ shared by all levels, so
+the minimiser is unchanged and the relation between levels is not distorted: the identity, $\log y$,
+$\log(y-c)$ with $c=\min y-\rho\,(\operatorname{median}y-\min y)$, or a Yeo--Johnson power transform fitted by
+maximum likelihood. A failed evaluation (non-finite, or above a cap $y_{\rm cap}$ such as the loss of an
+untrained model) is replaced by $y_{\rm cap}$ before $g$ is applied.
+
+%======================================================================
+\section{What the surrogate supplies}\label{sec:model}
+
+\subsection{Trajectories and the predictive of the target}
+The fitted MF-RFF model holds $S$ coupled trajectories. Trajectory $s$ fixes the weight draws of the
+levels $0,\dots,T-1$, i.e.\ one sample path of every level below the target. Given it, the target level is
+a conjugate normal--inverse-gamma regression on its design row $\psi_s(x)$, so
+\begin{equation}
+  f_T(x)\mid s,\D\;\sim\;t_{\nu}\!\Big(\bar y_T+\mu_s(x),\;\tfrac{Q_s}{\nu}H_s(x)\Big),
+  \qquad \nu=N_T+2a,\qquad H_s(x)=\psi_s(x)K_s^{-1}\psi_s(x)\T ,
+  \label{eq:traj}
+\end{equation}
+a Student-$t$ with $\nu$ degrees of freedom, location $\bar y_T+\mu_s(x)$ and variance
+\begin{equation}
+  \sigma_s^2(x)=c_s H_s(x),\qquad c_s=\frac{Q_s}{\nu-2},
+\end{equation}
+where $K_s$, $Q_s$ are the posterior precision and quadratic form of trajectory $s$ and $\bar y_T$ the
+output centring. The predictive of the target is the equal-weight mixture over trajectories,
+\begin{equation}
+  p\big(f_T(x)\mid\D\big)\approx\frac1S\sum_{s=1}^S t_{\nu}\!\Big(\bar y_T+\mu_s(x),\tfrac{Q_s}{\nu}H_s(x)\Big),
+  \label{eq:mixture}
+\end{equation}
+with mean and epistemic variance (law of total variance)
+\begin{equation}
+  m_T(x)=\bar y_T+\frac1S\sum_s\mu_s(x),\qquad
+  v_T(x)=\frac1S\sum_s\big(\mu_s(x)-\bar\mu(x)\big)^2+\frac1S\sum_s c_sH_s(x).
+  \label{eq:mv}
+\end{equation}
+With a single level there is one closed-form component ($S$ is replaced by $1$).
+
+\subsection{Coupled draws and noise}
+For every level $\ell\le T$ the model also gives centred, noise-free draws $Z_{\ell,s}(x)$: for $\ell<T$
+the sample path that trajectory $s$ fixes, and for $\ell=T$ a draw from \eqref{eq:traj}. They are joint
+across inputs and levels, which is what makes cross-level and cross-input covariances computable. The
+centred draws over trajectories are written
+\begin{equation}
+  B_{\ell,s}(x)=Z_{\ell,s}(x)-\frac1S\sum_{s'}Z_{\ell,s'}(x).
+\end{equation}
+The noise variance of level $\ell$ is estimated by the mean of its posterior draws,
+$\sbar_\ell^2=\frac1S\sum_s\sigma_{\ell,s}^2$.
+
+\subsection{Gradients and small designs}
+After a fit, the frequencies, the weight draws and the factorisations are fixed, so $\mu_s$, $H_s$ and
+$Z_{\ell,s}$ are smooth functions of $x$ with exact gradients (chain rule through the cosine/sine
+feature map, and through the lower-level paths on non-linear links). Every criterion below inherits
+exact gradients from them.
+
+BO starts with few target evaluations, where the default number of random frequencies is tiny
+(two at $N_T=3$). Since the leverage loses roughly a fraction $N/p$ of the prior variance far from the
+data, the target posterior would be overconfident there. A floor $m_\ell\ge m_{\min}$ on the number of
+frequencies removes this without changing the model when the data are many.
+
+%======================================================================
+\section{Incumbent and recommendation}\label{sec:inc}
+
+With noisy outputs the best observed value is an optimistic incumbent (the minimum of noisy values is
+biased low). The incumbent is the effective best of Huang et al.\ \cite{huang2006} among the evaluated
+target points $X_T$:
+\begin{equation}
+  x^{\ast\ast}=\argmin_{x\in X_T}\Big[m_T(x)+\kappa\sqrt{v_T(x)}\Big],\qquad y^\ast=m_T(x^{\ast\ast}),
+  \label{eq:inc}
+\end{equation}
+with $\kappa=1$ (risk-averse: a point is not credited for looking good only because it is uncertain);
+$\kappa=0$ gives the plug-in incumbent.
+
+The configuration reported at the end is
+\begin{equation}
+  \hat x_{\rm in}=\argmin_{x\in X_T}m_T(x)\quad\text{(in-sample)}\qquad\text{or}\qquad
+  \hat x_{\rm gl}=\argmin_{x\in\X}m_T(x)\quad\text{(global)}.
+\end{equation}
+The in-sample choice only reports configurations that were actually run at the target and is the one
+consistent with EI; the global choice searches the whole box and is kept only when its mean is lower.
+
+%======================================================================
+\section{Expected improvement}\label{sec:ei}
+
+\subsection{Definition}
+The improvement of the target at $x$ over the incumbent and its expectation are
+\begin{equation}
+  I(x)=\big(y^\ast-f_T(x)\big)^+,\qquad \mathrm{EI}(x)=\E\big[I(x)\mid\D\big].
+\end{equation}
+EI \cite{jones1998} is large where the mean is low (exploitation) or the uncertainty is large
+(exploration).
+
+\subsection{One component}
+For a Gaussian $f\sim\N(\mu,\sigma^2)$, with $z=(y^\ast-\mu)/\sigma$,
+\begin{equation}
+  \mathrm{EI}=\sigma\,h(z),\qquad h(z)=\phi(z)+z\Phi(z),\qquad
+  \frac{\partial\mathrm{EI}}{\partial\mu}=-\Phi(z),\qquad \frac{\partial\mathrm{EI}}{\partial\sigma}=\phi(z),
+  \label{eq:eigauss}
+\end{equation}
+where $\phi,\Phi$ are the standard normal density and distribution function, and $h(z)=\E[(z-U)^+]$ for
+$U\sim\N(0,1)$. For a Student-$t$ $f=\mu+\tau\epsilon$, $\epsilon\sim t_\nu$, with $z=(y^\ast-\mu)/\tau$,
+\begin{equation}
+  \mathrm{EI}=\tau\,h_\nu(z),\qquad h_\nu(z)=z\,T_\nu(z)+\frac{\nu+z^2}{\nu-1}\,t_\nu(z),\qquad
+  \frac{\partial\mathrm{EI}}{\partial\mu}=-T_\nu(z),\qquad \frac{\partial\mathrm{EI}}{\partial\tau}=\frac{\nu+z^2}{\nu-1}\,t_\nu(z),
+  \label{eq:eit}
+\end{equation}
+where $t_\nu,T_\nu$ are the density and distribution function of $t_\nu$. Both follow from
+$h_\nu'(z)=T_\nu(z)$ and $\partial_\tau[\tau h_\nu(z)]=h_\nu(z)-z\,h_\nu'(z)$; as $\nu\to\infty$, \eqref{eq:eit}
+tends to \eqref{eq:eigauss}.
+
+\subsection{The mixture}
+Under the surrogate the predictive is the mixture \eqref{eq:mixture}, and the expectation of a mixture is
+the average of the component expectations, so EI is exact without any Gaussian approximation of the
+whole predictive:
+\begin{equation}
+  \mathrm{EI}(x)=\frac1S\sum_{s=1}^S\mathrm{EI}_s(x),
+\end{equation}
+with component $s$ Student-$t$ ($\nu$ degrees of freedom, location $\mu_s$, scale
+$\tau_s=\sigma_s\sqrt{(\nu-2)/\nu}$, so its variance is $\sigma_s^2=c_sH_s$), and $y^\ast$ taken in the
+centred units of $\mu_s$ (i.e.\ $y^\ast-\bar y_T$). Gaussian components with the same variances are an
+option; they underestimate EI in the tail when $N_T$ is small, because EI lives in the tail. A mixture
+keeps the skewness and multimodality that a non-linear link produces.
+
+\subsection{Gradient}
+With $\sigma_s=\sqrt{c_sH_s}$ and hence $\nabla\sigma_s=c_s\nabla H_s/(2\sigma_s)$,
+\begin{equation}
+  \nabla\mathrm{EI}(x)=\frac1S\sum_s\Big[\frac{\partial\mathrm{EI}_s}{\partial\mu}\,\nabla\mu_s(x)
+  +\frac{\partial\mathrm{EI}_s}{\partial\sigma}\,\nabla\sigma_s(x)\Big],
+\end{equation}
+with the partial derivatives of \eqref{eq:eigauss} or \eqref{eq:eit}
+($\partial_\sigma=\sqrt{(\nu-2)/\nu}\;\partial_\tau$ for Student-$t$ components). The values
+$\mu_s$, $H_s$ and their gradients come from one pass of the model.
+
+%======================================================================
+\section{Log expected improvement}\label{sec:logei}
+
+\subsection{Why the log}
+For $z\to-\infty$, $h(z)\sim\phi(z)/z^2$, which underflows in double precision for $z$ below about $-38$;
+its gradient vanishes there too. Far from the incumbent, or late in a run, EI is then exactly zero over
+most of the domain and a gradient-based optimiser has nothing to follow. In exact arithmetic
+$\log\mathrm{EI}$ has the same maximiser; evaluated stably (Ament et al.\ \cite{ament2023}) it stays finite
+with an informative gradient. LogEI is therefore the same criterion, made numerically usable:
+\begin{equation}
+  \log\mathrm{EI}_s=\log\sigma_s+\log h(z_s).
+\end{equation}
+
+\subsection{Stable evaluation of $\log h$}
+Write $M(z)=\Phi(z)/\phi(z)$ (Mills' ratio) and $R(z)=h(z)/\phi(z)=1+zM(z)$. Then
+\begin{equation}
+  \log h(z)=\begin{cases}
+  \log\big(\phi(z)+z\Phi(z)\big), & z>-1,\\[2pt]
+  \log\phi(z)+\log R(z), & z\le-1,
+  \end{cases}
+  \qquad \log\phi(z)=-\tfrac12z^2-\tfrac12\log 2\pi ,
+\end{equation}
+so nothing that underflows is ever formed. For $-100<z\le-1$,
+\begin{equation}
+  M(z)=\sqrt{\pi/2}\;\erfcx\!\big(|z|/\sqrt2\big),\qquad R(z)=1-|z|\,M(z),
+\end{equation}
+with $\erfcx(u)=e^{u^2}\operatorname{erfc}(u)$; this loses about $\epsilon z^2$ relative accuracy
+($\epsilon$ the machine precision), so for $z\le-100$ the exact asymptotic series is used instead,
+\begin{align}
+  M(z)&=\frac1{|z|}\Big(1-\frac1{z^2}+\frac3{z^4}-\frac{15}{z^6}+\frac{105}{z^8}-\frac{945}{z^{10}}\Big),\\
+  R(z)&=\frac1{z^2}\Big(1-\frac3{z^2}+\frac{15}{z^4}-\frac{105}{z^6}+\frac{945}{z^8}-\frac{10395}{z^{10}}\Big),
+\end{align}
+whose truncation error at $|z|\ge100$ is below $10^{-19}$ in relative terms.
+
+\subsection{Gradient}
+With $g(z)=\mathrm d\log h/\mathrm dz=\Phi(z)/h(z)$,
+\begin{equation}
+  \frac{\partial\log\mathrm{EI}}{\partial\mu}=-\frac{g(z)}{\sigma},\qquad
+  \frac{\partial\log\mathrm{EI}}{\partial\sigma}=\frac{1-z\,g(z)}{\sigma}.
+\end{equation}
+For $z\le-1$, $g(z)=M(z)/R(z)$ is computed as a ratio, never as $\exp(\log\Phi-\log h)$: that difference
+of two numbers of size $z^2/2$ would lose all accuracy far in the tail.
+
+\subsection{Student-$t$ components}
+The Student-$t$ tails are polynomial, so $h_\nu$ only underflows at astronomically negative $z$. For $z<0$,
+\begin{equation}
+  \log h_\nu(z)=\log t_\nu(z)+\log\Big(\frac{\nu+z^2}{\nu-1}-|z|\,\frac{T_\nu(z)}{t_\nu(z)}\Big),
+  \qquad \frac{\mathrm d\log h_\nu}{\mathrm dz}=\frac{T_\nu(z)}{h_\nu(z)} .
+\end{equation}
+Both terms in the bracket grow like $z^2/\nu$ while their difference grows like $z^2/(\nu(\nu-1))$, so the
+cancellation costs only about $\log_{10}\nu$ digits, however negative $z$ is. The partial derivatives
+have the Gaussian form above with $g=T_\nu/h_\nu$ and $\sigma$ replaced by $\tau$.
+
+\subsection{The mixture}
+\begin{equation}
+  \log\mathrm{EI}(x)=\LSE_s\big(\log\mathrm{EI}_s(x)\big)-\log S,\qquad
+  \nabla\log\mathrm{EI}=\sum_s w_s\,\nabla\log\mathrm{EI}_s,\qquad
+  w_s=\frac{\mathrm{EI}_s}{\sum_{s'}\mathrm{EI}_{s'}} ,
+\end{equation}
+with the weights computed as $w_s=\exp(\log\mathrm{EI}_s-\LSE)$.
+
+EI is maximised on the linear scale, as it classically is; LogEI on the log scale. The two differ only
+where EI underflows, which is precisely where LogEI keeps a usable signal.
+
+%======================================================================
+\section{Augmented expected improvement (multi-fidelity EI)}\label{sec:aei}
+
+EI scores an evaluation of the target only. The augmented EI of Huang et al.\ \cite{huang2006} scores an
+evaluation of level $\ell$ at $x$ by the target EI at $x$, discounted by how much that evaluation can
+reveal about $f_T(x)$ and by its cost:
+\begin{equation}
+  \mathrm{AEI}_\ell(x)=\mathrm{EI}_T(x)\;\alpha_1(x,\ell)\;\alpha_2(x,\ell)\;\frac{c_T}{c_\ell},
+\end{equation}
+\begin{equation}
+  \alpha_1(x,\ell)=\big|\Corr\big(f_T(x),f_\ell(x)\big)\big|,\qquad
+  \alpha_2(x,\ell)=1-\frac{\sigma_\ell}{\sqrt{\Var f_\ell(x)+\sigma_\ell^2}}.
+\end{equation}
+$\alpha_1$ measures how informative level $\ell$ is about the target at the same input ($\alpha_1=1$ at
+$\ell=T$); $\alpha_2$ discounts noisy observations (it vanishes when the noise dominates the remaining
+uncertainty, so repeating a well-known point is not rewarded); the cost ratio is implemented by the level
+rule of Section~\ref{sec:decision}, which divides by $\Cst_\ell$.
+
+All three factors come from the coupled draws at $x$:
+\begin{equation}
+  \widehat{\Cov}=\frac1S\sum_sB_{T,s}B_{\ell,s},\qquad \widehat V_k=\frac1S\sum_sB_{k,s}^2,\qquad
+  \hat\alpha_1=\frac{|\widehat{\Cov}|}{\sqrt{\widehat V_T\widehat V_\ell}},\qquad
+  \hat\alpha_2=1-\frac{\sbar_\ell}{\sqrt{\widehat V_\ell+\sbar_\ell^2}} ,
+\end{equation}
+all evaluated at $x$. The criterion is used on the log scale,
+$\log\mathrm{AEI}_\ell=\log\mathrm{EI}_T+\log\hat\alpha_1+\log\hat\alpha_2$, with
+\begin{align}
+  \nabla\log\hat\alpha_1&=\frac{\nabla\widehat{\Cov}}{\widehat{\Cov}}-\frac{\nabla\widehat V_T}{2\widehat V_T}
+  -\frac{\nabla\widehat V_\ell}{2\widehat V_\ell},\qquad
+  \nabla\widehat{\Cov}=\frac1S\sum_s\big(B_{\ell,s}\nabla B_{T,s}+B_{T,s}\nabla B_{\ell,s}\big),\\
+  \nabla\log\hat\alpha_2&=\frac{\sbar_\ell\,\nabla\widehat V_\ell}{2\hat\alpha_2\,(\widehat V_\ell+\sbar_\ell^2)^{3/2}},\qquad
+  \nabla\widehat V_k=\frac2S\sum_sB_{k,s}\nabla B_{k,s}.
+\end{align}
+The correlation is local (at one input) and linear; Section~\ref{sec:limits} discusses what that misses.
+
+%======================================================================
+\section{The decision}\label{sec:decision}
+
+\subsection{Choosing the level}
+For each level $\ell$ that may be chosen, the criterion $F_\ell$ (one of the above) is maximised over the
+cube, and the level with the largest criterion per unit cost wins:
+\begin{equation}
+  x^\star_\ell=\argmax_{x}F_\ell(x),\qquad
+  \mathrm{crit}_\ell=\begin{cases}F_\ell(x^\star_\ell)/\Cst_\ell & \text{linear scale},\\
+  \log F_\ell(x^\star_\ell)-\log\Cst_\ell & \text{log scale},\end{cases}\qquad
+  \ell^\star=\argmax_\ell\mathrm{crit}_\ell ,
+\end{equation}
+ties going to the lowest level. A level may be chosen if its run cost fits in what remains of the budget,
+$\Cst_\ell\le B-\text{spent}$. The criteria are:
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+criterion & $F_\ell(x)$ & levels & scale\\
+\midrule
+EI & $\mathrm{EI}(x)$ & target only & linear\\
+LogEI & $\log\mathrm{EI}(x)$ & target only & log\\
+MF-EI & $\mathrm{EI}_T(x)\,\hat\alpha_1\hat\alpha_2$ & all & linear\\
+MF-LogEI & $\log\mathrm{EI}_T+\log\hat\alpha_1+\log\hat\alpha_2$ & all & log\\
+\bottomrule
+\end{tabular}
+\end{center}
+With EI and LogEI the lower levels inform the surrogate (through the initial design) but are never chosen.
+
+\subsection{Maximising a criterion}
+Each maximisation follows the same scheme.
+\begin{enumerate}[nosep]
+\item \emph{Pool.} A scrambled Sobol set of the cube, plus the incumbent $x^{\ast\ast}$, the in-sample
+  recommendation $\hat x_{\rm in}$ and Gaussian perturbations of both ($x+\N(0,s^2I)$, clipped), since EI
+  maxima are often narrow and close to the current best. The model pass on the pool is computed
+  once and shared by every level.
+\item \emph{Starts.} The best pool points, taken greedily at least a distance $\delta$ apart, so that the
+  starts do not all sit on one peak.
+\item \emph{Local search.} L-BFGS-B in the cube with the exact gradient, on the criterion's scale. On the
+  linear scale the objective is divided by the largest pool value in absolute terms, which leaves the
+  maximiser unchanged and keeps the optimiser's absolute tolerances meaningful.
+\item \emph{Result.} The best of the local optima and the best pool point, compared on the criterion's
+  own scale (never through $\exp$, so very small log values still compare correctly). It is never worse
+  than the screen. With discrete parameters each local optimum is snapped and its grid neighbours rescored.
+\end{enumerate}
+
+%======================================================================
+\section{The loop}\label{sec:loop}
+
+\begin{algorithm}[H]
+\caption{Multi-fidelity BO with MF-RFF}
+\begin{algorithmic}[1]
+\Require initial designs $\D_0,\dots,\D_{T}$, costs $c$, budget $B$, criterion, transform $g$
+\State spent $\gets$ cost of the initial design
+\Loop
+  \State $\mathcal L\gets\{\ell:\Cst_\ell\le B-\text{spent}\}$ (only $T$ for EI and LogEI); \textbf{if} $\mathcal L=\emptyset$ \textbf{then break}
+  \State fit $g$ on all outputs; fit a new surrogate on $\{(X_\ell,g(y_\ell))\}$ (hyperparameters and trajectories)
+  \State incumbent $y^\ast$ \eqref{eq:inc}; pool; model pass on the pool
+  \For{$\ell\in\mathcal L$}
+    \State $x^\star_\ell\gets\argmax_xF_\ell(x)$ (Section~\ref{sec:decision}); compute $\mathrm{crit}_\ell$
+  \EndFor
+  \State $\ell^\star\gets\argmax_\ell\mathrm{crit}_\ell$; evaluate $y_{\ell^\star}(x^\star_{\ell^\star})$; append it; spent $\gets$ spent $+\Cst_{\ell^\star}$
+\EndLoop
+\State \Return the recommendation $\hat x_{\rm in}$ or $\hat x_{\rm gl}$ of the final surrogate
+\end{algorithmic}
+\end{algorithm}
+
+The same loop is exposed as \emph{ask} (fit, decide, return $(x,\ell)$) and \emph{tell} (record an
+observation and its cost), so evaluations can run as external jobs. A failed fit or decision falls back to
+a random point at the cheapest affordable level. The state (data, spend, random-number state) is saved
+after every observation; random numbers reach the quasi-Monte Carlo generators only as integer seeds drawn
+from the saved generator, so a restored state reproduces the next decision exactly.
+
+%======================================================================
+\section{Approximations and limitations}\label{sec:limits}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{A local, linear correlation.} $\alpha_1$ is the linear correlation between $f_T(x)$ and
+  $f_\ell(x)$ at one input. A non-monotone link is the hard case: if $f_T\approx g(f_\ell)$ with $g$
+  quadratic, that correlation can be near zero although $f_\ell$ is informative, and $\alpha_1$ then
+  undervalues level $\ell$ there. It is also local: what an observation at $x$ reveals about
+  $f_T$ elsewhere is ignored.
+\item \textbf{Monte Carlo error.} Covariances estimated from $S$ trajectories carry an error of order
+  $1/\sqrt S$ relative to the product of the standard deviations. EI and augmented EI average over
+  trajectories, so the error is benign; $S$ of a few hundred to a thousand keeps it small.
+\item \textbf{Hyperparameters.} The criteria hold the tuned bandwidths and nuggets fixed
+  (type-II maximum likelihood); their uncertainty is not propagated.
+\item \textbf{Myopia.} All criteria look one step ahead.
+\item \textbf{Noise model.} The noise is homoscedastic within a level and independent across levels;
+  heteroscedastic or heavy-tailed objectives rely on the output transform and the cap of failed runs.
+\item \textbf{Small designs.} With few target points the random-feature posterior is overconfident away
+  from the data unless the number of frequencies is floored ($m_{\min}$).
+\end{enumerate}
+
+%======================================================================
+\section{Notation}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+$\ell$, $T=L-1$ & fidelity level; target level\\
+$c_\ell$, $\Cst_\ell$, $B$ & cost of one evaluation; run cost of an acquisition at level $\ell$; budget\\
+$S$, $s$ & number of trajectories; trajectory index\\
+$\mu_s(x)$, $H_s(x)$, $c_s$ & conditional mean (centred), leverage and posterior mean of $\sigma^2$ of the target given trajectory $s$\\
+$\nu=N_T+2a$ & Student-$t$ degrees of freedom of the target components\\
+$m_T$, $v_T$ & predictive mean and epistemic variance of $f_T$ \eqref{eq:mv}\\
+$Z_{\ell,s}$, $B_{\ell,s}$ & coupled draw of $f_\ell$ and its centred version\\
+$\sbar_\ell^2$ & noise variance of level $\ell$ (mean of the posterior draws)\\
+$y^\ast$, $x^{\ast\ast}$ & incumbent and its location \eqref{eq:inc}\\
+$\hat x_{\rm in}$, $\hat x_{\rm gl}$ & in-sample and global recommendations\\
+$h$, $h_\nu$ & $h(z)=\phi(z)+z\Phi(z)$; its Student-$t$ analogue \eqref{eq:eit}\\
+$M$, $R$ & $\Phi/\phi$ and $h/\phi$\\
+$\hat\alpha_1$, $\hat\alpha_2$ & correlation and noise factors of augmented EI\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{thebibliography}{9}
+\bibitem{ament2023} S.~Ament, S.~Daulton, D.~Eriksson, M.~Balandat and E.~Bakshy.
+  Unexpected improvements to expected improvement for Bayesian optimization. \emph{NeurIPS}, 2023.
+\bibitem{huang2006} D.~Huang, T.~T.~Allen, W.~I.~Notz and R.~A.~Miller.
+  Sequential kriging optimization using multiple-fidelity evaluations.
+  \emph{Structural and Multidisciplinary Optimization} 32:369--382, 2006.
+\bibitem{jones1998} D.~R.~Jones, M.~Schonlau and W.~J.~Welch.
+  Efficient global optimization of expensive black-box functions.
+  \emph{Journal of Global Optimization} 13:455--492, 1998.
+\end{thebibliography}
+
+\end{document}

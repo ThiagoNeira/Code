@@ -1,0 +1,568 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,tabularx}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\T}{^{\mathsf T}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\X}{\mathcal{X}}
+\newcommand{\D}{\mathcal{D}}
+\newcommand{\Obs}{\mathcal{O}}
+\newcommand{\Cst}{\mathcal{C}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\sh}{\hat\sigma^{2}}
+\newcommand{\sbar}{\bar\sigma^{2}}
+\newcommand{\y}{\mathbf{y}}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Cov}{Cov}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\numberwithin{equation}{section}
+\setlength{\emergencystretch}{3em}
+
+\title{Active learning criteria for the multi-fidelity Bayesian RFF model:\\
+ALM and ALC}
+\author{Description of \code{model/} and \code{al/active_learning.py}}
+\date{27 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Two acquisition criteria drive the active learning (AL) loop. \textbf{ALM} (MacKay) scores a
+point $x$ at fidelity level $\ell$ by the epistemic variance of the level-$\ell$ latent function at $x$.
+\textbf{ALC} (Cohn) scores it by how much observing at $x$ would reduce the variance of the
+\emph{highest}-fidelity function, averaged over a reference set. Both are maximised over $x$ level by
+level, divided by the cost of the run, and compared. This note gives the equations for the two
+criteria, their gradients, the optimiser, and what changes between nested and non-nested acquisition.
+\end{abstract}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+
+%======================================================================
+\section{Quantities supplied by the model}
+
+\subsection{Levels, data and features}
+Fidelity levels are $\ell=0,\dots,L-1$, with $0$ the cheapest and $T:=L-1$ the target. Inputs lie in a
+box $\X=\prod_{j=1}^{d}[\mathrm{lb}_j,\mathrm{ub}_j]$. Level $\ell$ has data
+$\D_\ell=\{(x_{\ell n},y_{\ell n})\}_{n=1}^{N_\ell}$, modelled as
+\begin{equation}
+  y_\ell(x)=\bar y_\ell+f_\ell(x)+\varepsilon_\ell,\qquad \varepsilon_\ell\sim\N(0,\sigma_\ell^2),
+\end{equation}
+where $\bar y_\ell$ is the sample mean of the level-$\ell$ outputs and $f_\ell$ is the \emph{centred}
+latent function. The vector of centred outputs is $\y_\ell\in\R^{N_\ell}$.
+
+Each level uses $m_\ell$ random Fourier frequencies, the rows of $\Omega_\ell$, and the feature map
+\begin{equation}
+  \phi_\ell(v)=\frac{1}{\sqrt{m_\ell}}
+  \begin{bmatrix}\cos(\Omega_\ell v)\\ \sin(\Omega_\ell v)\end{bmatrix}\in\R^{p_\ell},
+  \qquad p_\ell=2m_\ell,\qquad \|\phi_\ell(v)\|_2=1 .
+\end{equation}
+Each frequency is a unit-scale spectral draw multiplied element-wise by $\sqrt{2\eta_\ell}$, where
+$\eta_\ell$ holds the ARD bandwidths.
+
+\subsection{Links between levels}
+Let $z$ stand for the value of $f_{\ell-1}(x)$. The level-$\ell$ design vector $\psi_\ell$ is
+\begin{equation}\label{eq:links}
+  \psi_\ell(x,z)=
+  \begin{cases}
+    \phi_0(x), & \ell=0,\\[2pt]
+    \begin{bmatrix}\phi_\ell(x)\\ z\end{bmatrix}, & \text{linear (Kennedy--O'Hagan) link},\\[10pt]
+    \phi_\ell\!\left(\begin{bmatrix}x\\ (z-\mu^{\rm in}_\ell)/s^{\rm in}_\ell\end{bmatrix}\right),
+      & \text{non-linear (NARGP-style) link},
+  \end{cases}
+\end{equation}
+and $f_\ell(x)=\psi_\ell\big(x,f_{\ell-1}(x)\big)\T w_\ell$. The constants $\mu^{\rm in}_\ell$ and
+$s^{\rm in}_\ell$ standardise the lower-level input. For a linear link, $w_\ell=(\beta_\ell,\rho_\ell)$.
+
+\subsection{Conjugate posterior for one design matrix}
+For a design matrix $\Psi\in\R^{N\times q}$ and centred outputs $\y$, the prior is
+$w\mid\sigma^2\sim\N(0,\sigma^2P^{-1})$ and $\sigma^2\sim\mathrm{IG}(a,b)$, with
+$P=\lambda I$ (level 0 and non-linear links) or $P=\diag(\lambda I_p,1/\tau)$ (linear links),
+$\tau=10^5$ and $a=b=10^{-6}$. Then
+\begin{gather}
+  K=\Psi\T\Psi+P,\qquad\gamma=K^{-1}\Psi\T\y,\qquad
+  Q=\|\y-\Psi\gamma\|^2+\gamma\T P\gamma+2b,\\
+  w\mid\sigma^2,\D\sim\N(\gamma,\sigma^2K^{-1}),\qquad
+  \sigma^2\mid\D\sim\mathrm{IG}\!\left(a+\tfrac N2,\tfrac Q2\right),\\
+  \sh:=\mathbb E[\sigma^2\mid\D]=\frac{Q}{N+2a-2}.
+\end{gather}
+The \emph{leverage} of a design vector $\psi$ is $h(\psi)=\psi\T K^{-1}\psi$. When $q>N$ (the usual
+case here) the code works in the dual, with $M=I_N+\Psi P^{-1}\Psi\T=L_ML_M\T$:
+\begin{equation}
+  K^{-1}=P^{-1}-P^{-1}\Psi\T M^{-1}\Psi P^{-1},\qquad
+  h(\psi)=\max\Big\{0,\;\psi\T P^{-1}\psi-\big\|L_M^{-1}\Psi P^{-1}\psi\big\|^2\Big\}.
+\end{equation}
+On level 0 and on non-linear levels $\psi\T P^{-1}\psi=1/\lambda$ exactly. The nugget $\lambda_\ell$
+and the bandwidths $\eta_\ell$ are fitted by maximum marginal likelihood and then held \emph{fixed}
+while a point is being chosen.
+
+\subsection{Coupled posterior trajectories}\label{sec:traj}
+The model keeps $S$ joint draws of $(f_0,\dots,f_T)$. For each $s=1,\dots,S$:
+\begin{enumerate}[itemsep=2pt]
+  \item Level 0: draw $\sigma^2_{0s}\sim\mathrm{IG}(a+N_0/2,\,Q_0/2)$ and
+        $w_{0s}\sim\N(\gamma_0,\sigma^2_{0s}K_0^{-1})$; set $z_{0s}(x)=\phi_0(x)\T w_{0s}$.
+  \item For $\ell=1,\dots,T$: build $\Psi_{\ell s}$ with rows
+        $\psi_\ell\big(x_{\ell n},z_{\ell-1,s}(x_{\ell n})\big)\T$; compute
+        $(K_{\ell s},\gamma_{\ell s},Q_{\ell s})$; draw $\sigma^2_{\ell s}$ and $w_{\ell s}$; set
+        \begin{equation}\label{eq:draw}
+          \psi_{\ell s}(x):=\psi_\ell\big(x,z_{\ell-1,s}(x)\big),\qquad
+          z_{\ell s}(x)=\psi_{\ell s}(x)\T w_{\ell s}.
+        \end{equation}
+\end{enumerate}
+The values of $f_{\ell-1}$ at $X_\ell$ come from the draws, never from looking up $y_{\ell-1}$.
+\textbf{The fit therefore does not require nested designs.} The fit is also sequential: data at level
+$\ell$ never update the posteriors of levels below $\ell$.
+
+\subsection{Predictive moments}
+Given the lower-level path of trajectory $s$, level $\ell\ge1$ is a conjugate linear model, with
+\begin{equation}
+  \mu_{\ell s}(x)=\psi_{\ell s}(x)\T\gamma_{\ell s},\qquad
+  h_{\ell s}(x)=\psi_{\ell s}(x)\T K_{\ell s}^{-1}\psi_{\ell s}(x),\qquad
+  \Var[f_\ell(x)\mid\text{path }s]=\sh_{\ell s}\,h_{\ell s}(x).
+\end{equation}
+The law of total variance over the $S$ paths gives the \emph{epistemic} variance of $f_\ell(x)$:
+\begin{equation}\label{eq:V}
+  \boxed{V_\ell(x)=
+  \underbrace{\frac1S\sum_{s=1}^S\big(\mu_{\ell s}(x)-\bar\mu_\ell(x)\big)^2}_{\text{propagated from lower levels (\texttt{var\_prop})}}
+  +\underbrace{\frac1S\sum_{s=1}^S\sh_{\ell s}\,h_{\ell s}(x)}_{\text{own weights (\texttt{var\_weights})}}},
+  \qquad\bar\mu_\ell=\frac1S\sum_s\mu_{\ell s}.
+\end{equation}
+At level 0 there is nothing to propagate and the expression is closed form,
+\begin{equation}\label{eq:V0}
+  V_0(x)=\sh_0\,\phi_0(x)\T K_0^{-1}\phi_0(x).
+\end{equation}
+The total predictive variance of a new observation adds the noise term $\frac1S\sum_s\sh_{\ell s}$.
+
+\paragraph{Linear links.} Here $\Phi=\Phi_\ell(X_\ell)$ is shared by all trajectories and only the
+column $\mathbf f_s=\big(z_{\ell-1,s}(x_{\ell n})\big)_{n}$ changes. With
+$K_\Phi=\Phi\T\Phi+\lambda I$, $M_\Phi=I+\Phi\Phi\T/\lambda$, $g_s=K_\Phi^{-1}\Phi\T\mathbf f_s$ and the
+Schur complement $\kappa_s=1/\tau+\mathbf f_s\T M_\Phi^{-1}\mathbf f_s$,
+\begin{align}
+  \hat\rho_s&=\mathbf f_s\T M_\Phi^{-1}\y_\ell/\kappa_s,\qquad
+  \hat\beta_s=K_\Phi^{-1}\Phi\T\y_\ell-g_s\hat\rho_s,\\
+  Q_{\ell s}&=\y_\ell\T M_\Phi^{-1}\y_\ell-(\mathbf f_s\T M_\Phi^{-1}\y_\ell)^2/\kappa_s+2b,\\
+  \mu_{\ell s}(x)&=\phi_\ell(x)\T\hat\beta_s+\hat\rho_s z_{\ell-1,s}(x),\\
+  h_{\ell s}(x)&=\phi_\ell(x)\T K_\Phi^{-1}\phi_\ell(x)
+     +\frac{\big(z_{\ell-1,s}(x)-\phi_\ell(x)\T g_s\big)^2}{\kappa_s}. \label{eq:schurh}
+\end{align}
+So one factorisation of $\Phi$ serves all $S$ paths. Non-linear links need one factorisation per path.
+
+%======================================================================
+\section{ALM: maximum epistemic variance}
+
+\subsection{Criterion}
+ALM (MacKay) asks where the model is most unsure about the level-$\ell$ function:
+\begin{equation}\label{eq:alm}
+  \boxed{A^{\rm ALM}_\ell(x)=V_\ell(x)}
+\end{equation}
+with $V_\ell$ from \eqref{eq:V}--\eqref{eq:V0}. Observation noise is left out because it does not shrink
+when more data are collected.
+
+\subsection{How it is computed at a point \texorpdfstring{$x$}{x}}
+\begin{enumerate}[itemsep=2pt]
+  \item Evaluate $z_{0s}(x)$ for $s=1,\dots,S$.
+  \item Propagate through levels $k=1,\dots,\ell-1$ with \eqref{eq:draw}, each path using its own weights.
+  \item At level $\ell$, compute $\mu_{\ell s}(x)$ and $h_{\ell s}(x)$ for every path.
+  \item Assemble \eqref{eq:V}. Levels above $\ell$ are not evaluated.
+\end{enumerate}
+Two properties follow from \eqref{eq:V}. Each $V_\ell$ is in the squared output units of its own level.
+For $\ell\ge1$, $V_\ell$ includes uncertainty inherited from the levels below.
+
+\subsection{Exact gradient}\label{sec:grad}
+\paragraph{Feature Jacobian.} For $\phi$ evaluated at the projection $u=u(x)\in\R^{m}$,
+\begin{equation}
+  \frac{\partial\phi}{\partial x}=D(u)\,\frac{\partial u}{\partial x},\qquad
+  D(u)=\frac1{\sqrt m}\begin{bmatrix}-\diag(\sin u)\\ \diag(\cos u)\end{bmatrix}.
+\end{equation}
+On level 0 and on linear links, $u=\Omega_\ell x$ and $\partial u/\partial x=\Omega_\ell$. On a non-linear
+link, split $\Omega_\ell=[\Omega^x_\ell\;\;\omega^f_\ell]$. Then, for path $s$,
+\begin{equation}
+  u_{\ell s}=\Omega^x_\ell x+\omega^f_\ell\,\frac{z_{\ell-1,s}(x)-\mu^{\rm in}_\ell}{s^{\rm in}_\ell},
+  \qquad
+  \frac{\partial u_{\ell s}}{\partial x}=\Omega^x_\ell+\frac{\omega^f_\ell\,\nabla z_{\ell-1,s}(x)\T}{s^{\rm in}_\ell}.
+\end{equation}
+
+\paragraph{Recursion.} Let $J_{\ell s}(x)=\partial\psi_{\ell s}(x)/\partial x$. It equals
+$\partial\phi_0/\partial x$ at level 0, $D(u_{\ell s})\,\partial u_{\ell s}/\partial x$ on a non-linear
+link, and $\begin{bsmallmatrix}\partial\phi_\ell/\partial x\\ \nabla z_{\ell-1,s}\T\end{bsmallmatrix}$ on a
+linear link. Then, going up one level at a time,
+\begin{equation}\label{eq:rec}
+  \nabla z_{\ell s}=J_{\ell s}\T w_{\ell s},\qquad
+  \nabla\mu_{\ell s}=J_{\ell s}\T\gamma_{\ell s},\qquad
+  \nabla h_{\ell s}=2J_{\ell s}\T K_{\ell s}^{-1}\psi_{\ell s}.
+\end{equation}
+On a linear link, with $J_\phi=\partial\phi_\ell/\partial x$, these read
+\begin{align}
+  \nabla z_{\ell s}&=J_\phi\T\beta_{\ell s}+\rho_{\ell s}\nabla z_{\ell-1,s},\qquad
+  \nabla\mu_{\ell s}=J_\phi\T\hat\beta_s+\hat\rho_s\nabla z_{\ell-1,s},\\
+  \nabla h_{\ell s}&=2J_\phi\T K_\Phi^{-1}\phi_\ell
+   +\frac{2}{\kappa_s}\big(z_{\ell-1,s}-\phi_\ell\T g_s\big)\big(\nabla z_{\ell-1,s}-J_\phi\T g_s\big).
+\end{align}
+
+\paragraph{Total.} The derivative of $\bar\mu_\ell$ cancels because
+$\sum_s(\mu_{\ell s}-\bar\mu_\ell)=0$, so
+\begin{equation}\label{eq:gradV}
+  \boxed{\nabla V_\ell(x)=\frac2S\sum_{s=1}^S\big(\mu_{\ell s}-\bar\mu_\ell\big)\nabla\mu_{\ell s}
+  +\frac1S\sum_{s=1}^S\sh_{\ell s}\nabla h_{\ell s}},\qquad
+  \nabla V_0=2\,\sh_0\,J_0\T K_0^{-1}\phi_0 .
+\end{equation}
+Where a dual leverage is clipped at zero, its gradient is set to zero too. The code never forms
+$J_{\ell s}$: it contracts it directly with a vector $r$. With
+$g_j=m^{-1/2}(\cos u_j\,r_{m+j}-\sin u_j\,r_j)$, one has
+$(D(u)\,\partial u/\partial x)\T r=(\partial u/\partial x)\T g$.
+
+%======================================================================
+\section{ALC: integrated variance reduction of the target level}
+
+\subsection{Criterion}
+Fix reference points $x'_1,\dots,x'_{n}$ (the set \code{X_ref}) and let $\Obs$ be the set of levels that
+would be observed at $x$. ALC (Cohn) is the average drop in target-level variance:
+\begin{equation}\label{eq:alcideal}
+  R_{\Obs}(x)\approx\frac1n\sum_{i=1}^n\Big(\Var[f_T(x'_i)\mid\D]
+  -\Var\big[f_T(x'_i)\mid\D,\;\{y_k(x)\}_{k\in\Obs}\big]\Big).
+\end{equation}
+
+\subsection{Gaussian conditioning on the coupled draws}
+Centre every draw over $s$:
+$\tilde z_{ks}(x)=z_{ks}(x)-\frac1S\sum_{s'}z_{ks'}(x)$. Define
+\begin{equation}
+  A\in\R^{n\times S},\;\;A_{is}=\tilde z_{Ts}(x'_i);\qquad
+  B(x)\in\R^{S\times|\Obs|},\;\;B_{sk}=\tilde z_{ks}(x),\;k\in\Obs .
+\end{equation}
+Because path $s$ is a joint draw of all levels, the sample moments estimate the joint posterior of
+$f_T(x'_i)$ and the observations at $x$:
+\begin{align}
+  v_i&=\frac1S\sum_sA_{is}^2 &&\text{variance of }f_T(x'_i),\\
+  c_i(x)&=\frac1S B\T A_{i\cdot}\T\in\R^{|\Obs|} &&\text{covariance of }f_T(x'_i)\text{ with }y_{\Obs}(x),\\
+  \Sigma(x)&=\frac1S B\T B+\diag\big(\sbar_k\big)_{k\in\Obs} &&\text{covariance of }y_{\Obs}(x),
+  \qquad \sbar_k=\frac1S\sum_s\sigma^2_{ks}. \label{eq:Sigma}
+\end{align}
+Note that $\sbar_k$ is the mean of the \emph{sampled} noise variances, whereas \eqref{eq:V} uses the
+analytic means $\sh_{ks}$. Treating $(f_T(x'_i),y_{\Obs}(x))$ as Gaussian,
+\begin{equation}
+  \Var\big[f_T(x'_i)\mid y_{\Obs}(x)\big]=v_i-c_i\T\Sigma^{-1}c_i .
+\end{equation}
+The reduction $c_i\T\Sigma^{-1}c_i$ does not depend on the value that will be observed, so no output has
+to be imputed. Averaging over the reference points,
+\begin{equation}\label{eq:alc}
+  \boxed{R_{\Obs}(x)=\frac1n\sum_{i=1}^nc_i(x)\T\Sigma(x)^{-1}c_i(x)
+  =\tr\!\big(\Sigma(x)^{-1}M(x)\big)}
+\end{equation}
+with
+\begin{equation}
+  M(x)=\frac{B\T G\,B}{S^2},\qquad G=\frac{A\T A}{n}\in\R^{S\times S}.
+\end{equation}
+The second equality follows from
+\[
+  \frac1n\sum_ic_i\T\Sigma^{-1}c_i
+  =\frac{1}{nS^2}\sum_iA_{i\cdot}B\,\Sigma^{-1}B\T A_{i\cdot}\T
+  =\frac{1}{S^2}\tr\!\Big(\Sigma^{-1}B\T\,\frac{A\T A}{n}\,B\Big).
+\]
+
+\subsection{Order of computation}
+\begin{enumerate}[itemsep=2pt]
+  \item \textbf{Once per decision:} propagate the $S$ paths to the $n$ reference points, centre them, and
+        form $G$ (code: \code{alc_reference}).
+  \item \textbf{For each candidate $x$:} evaluate $z_{ks}(x)$ for $k\in\Obs$; centre to get $B$; form
+        $\Sigma$ and $M$; return $\tr(\Sigma^{-1}M)$ (code: \code{alc_values}).
+\end{enumerate}
+The work per candidate is $O(S^2|\Obs|)$ for $M$ plus the propagation. It does not depend on $n$.
+In \code{active_learning_loop}, $X_{\rm ref}$ defaults to a Latin hypercube of $100\,d$ points.
+
+\subsection{Special cases}
+\paragraph{One observed level, $\Obs=\{\ell\}$.} $\Sigma$ is a scalar and
+\begin{equation}\label{eq:alc1}
+  R_{\{\ell\}}(x)=\frac1n\sum_{i=1}^n
+  \frac{\widehat\Cov\big(f_T(x'_i),f_\ell(x)\big)^2}{\widehat\Var\big(f_\ell(x)\big)+\sbar_\ell}.
+\end{equation}
+\paragraph{Two observed levels, $\Obs=\{0,1\}$.} Block inversion separates the gain from $y_0$ and the
+extra gain from $y_1$ once $y_0$ is known:
+\begin{equation}\label{eq:chain}
+  R_{\{0,1\}}(x)=R_{\{0\}}(x)+\frac1n\sum_{i=1}^n
+  \frac{\big(c_{i1}-\frac{\Sigma_{10}}{\Sigma_{00}}c_{i0}\big)^2}{\Sigma_{11}-\Sigma_{10}^2/\Sigma_{00}} .
+\end{equation}
+\paragraph{Single-fidelity model, $L=1$.} Replacing sample moments by exact ones gives Cohn's classical
+formula for a Bayesian linear model,
+\begin{equation}\label{eq:cohn}
+  R(x)=\frac{\sh_0}{1+h_0(x)}\;\frac1n\sum_{i=1}^n\big(\phi_0(x'_i)\T K_0^{-1}\phi_0(x)\big)^2 .
+\end{equation}
+The code does not use \eqref{eq:cohn}; it uses the sampled form \eqref{eq:alc} at every level, which
+carries Monte Carlo error. In a 2-D test with 24 points, the median relative error of \eqref{eq:alc}
+against \eqref{eq:cohn} was about $10\%$ at $S=250$ and $2.4\%$ at $S=4000$ (90th percentiles $33\%$
+and $6\%$).
+
+\subsection{Properties}
+Since the joint matrix of sample moments plus noise is positive semi-definite,
+\begin{equation}\label{eq:props}
+  0\le R_{\Obs}(x)\le\frac1n\sum_iv_i,\qquad \Obs\subseteq\Obs'\;\Rightarrow\;R_{\Obs}(x)\le R_{\Obs'}(x).
+\end{equation}
+Formula \eqref{eq:alc} is exact for a jointly Gaussian model and an approximation here, in particular
+through non-linear links. Hyperparameters are held fixed.
+
+\subsection{Exact gradient}
+Differentiating $\tr(\Sigma^{-1}M)$, with $\partial_j=\partial/\partial x_j$:
+\begin{align}
+  \partial_j\Sigma&=\tfrac1S\big(\partial_jB\T B+B\T\partial_jB\big),\qquad
+  \partial_jM=\tfrac1{S^2}\big(\partial_jB\T GB+B\T G\,\partial_jB\big),\\
+  \partial_jR&=\tr(\Sigma^{-1}\partial_jM)-\tr\big(\Sigma^{-1}(\partial_j\Sigma)\Sigma^{-1}M\big)\nonumber\\
+  &=\frac{2}{S^2}\tr\big(\Sigma^{-1}B\T G\,\partial_jB\big)-\frac2S\tr\big(\mathsf P\,B\T\partial_jB\big),
+  \qquad\mathsf P=\Sigma^{-1}M\Sigma^{-1}.
+\end{align}
+The code evaluates this as one contraction,
+\begin{equation}\label{eq:gradR}
+  \boxed{\partial_jR=\sum_{s=1}^S\sum_{k\in\Obs}W_{sk}\,\partial_jB_{sk}},\qquad
+  W=\frac2{S^2}\,GB\,\Sigma^{-1}-\frac2S\,B\,\mathsf P .
+\end{equation}
+Here $\partial_jB_{sk}$ is $\partial_jz_{ks}(x)$ centred over $s$, with $\nabla z_{ks}$ given by the
+recursion \eqref{eq:rec}. The noise terms $\sbar_k$ are constants in $x$.
+
+%======================================================================
+\section{Maximisation}
+
+\subsection{The problem solved at each level}
+Let $\Obs_\ell$ be the levels observed when level $\ell$ is bought (Section~\ref{sec:nested}) and set
+\begin{equation}
+  F_\ell(x)=\begin{cases}V_\ell(x)&\text{ALM},\\ R_{\Obs_\ell}(x)&\text{ALC},\end{cases}
+  \qquad x^\star_\ell\in\argmax_{x\in\X}F_\ell(x).
+\end{equation}
+Frequencies, weight draws and matrix factors are all fixed after the fit, so $F_\ell$ is a
+deterministic function of $x$ with exact gradients \eqref{eq:gradV} or \eqref{eq:gradR}. It is
+generally multimodal, hence a multi-start search (\code{_multistart_max}).
+
+\subsection{Step 1: screening}
+Draw a scrambled Sobol set $\{u_1,\dots,u_{n_s}\}\subset\X$ with $n_s=256$, fresh at every decision, and
+evaluate $F_\ell(u_i)$ in one vectorised call. For ALM a single \code{predict} call covers all levels.
+For ALC the draws on the pool are computed once for levels $0$ to the highest affordable one.
+
+\subsection{Step 2: separated starting points}
+Visit the pool in decreasing order of $F_\ell$. Keep $u$ as a start if, for every start $u'$ already kept,
+\begin{equation}
+  \Big\|\Big(\tfrac{u_j-u'_j}{\mathrm{ub}_j-\mathrm{lb}_j}\Big)_{j=1}^d\Big\|_2\ge\delta=0.05 .
+\end{equation}
+Stop at $n_{\rm start}=3$ starts. The separation prevents all starts from sitting on one peak.
+
+\subsection{Step 3: bounded local search on the log scale}
+From each start, run L-BFGS-B (at most 100 iterations, SciPy default tolerances) on
+\begin{equation}\label{eq:logobj}
+  \min_{x\in\X}\;g(x)=-\log F_\ell(x),\qquad\nabla g(x)=-\frac{\nabla F_\ell(x)}{F_\ell(x)} .
+\end{equation}
+The logarithm leaves the maximiser unchanged. It copes with criteria spanning many orders of magnitude,
+and the gradient $\nabla F/F$ does not depend on the scale of $F$. If $F_\ell(x)\le10^{-300}$, the code
+sets $g=-\log10^{-300}$ and $\nabla g=0$.
+
+With \code{jac='fd'} the gradient is instead a central difference,
+$\partial_j\log F(x)\approx[\log F(x+\delta_je_j)-\log F(x-\delta_je_j)]/(2\delta_j)$ with
+$\delta_j=10^{-5}(\mathrm{ub}_j-\mathrm{lb}_j)$, using the $2d+1$ points in one call.
+
+\subsection{Step 4: result}
+\begin{equation}
+  x^\star_\ell=\argmax F_\ell(x)\quad\text{over}\quad
+  \{\text{best pool point}\}\cup\{\text{local solutions}\}.
+\end{equation}
+The answer is never worse than the screen. It is not guaranteed to be the global maximiser.
+
+\subsection{Choosing the level}
+Let $\Cst_\ell$ be the cost of buying level $\ell$ and
+$\mathcal A=\{\ell:\Cst_\ell\le\text{budget}-\text{spent}\}$ the affordable levels. Then
+\begin{equation}\label{eq:level}
+  \boxed{\mathrm{crit}_\ell=\begin{cases}F_\ell(x^\star_\ell)/\Cst_\ell,&\ell\in\mathcal A,\\-\infty,&\ell\notin\mathcal A,\end{cases}
+  \qquad\ell^\star=\argmax_\ell\mathrm{crit}_\ell,\qquad x_{\rm new}=x^\star_{\ell^\star}}.
+\end{equation}
+Ties go to the lowest level. Levels that are not affordable are not optimised. Since $\Cst_\ell$ does not
+depend on $x$, cost affects \emph{which level} wins, not where each level's maximiser is.
+
+%======================================================================
+\section{Nested versus non-nested designs}\label{sec:nested}
+
+\subsection{Two meanings of ``nested''}
+A \emph{design} is nested when $X_{L-1}\subseteq X_{L-2}\subseteq\dots\subseteq X_0$. The argument
+\code{nested} of the AL code is a rule about \emph{acquisition}; it does not check the data.
+\code{nested=True} (default) keeps a nested initial design nested. \code{nested=False} buys one level at a
+time, so the design generally becomes (or stays) non-nested. The model fit accepts either
+(Section~\ref{sec:traj}).
+
+\subsection{What changes}
+With $c_k$ the cost of one evaluation at level $k$:
+\begin{center}
+\renewcommand{\arraystretch}{1.35}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{Nested} (\code{nested=True}) & \textbf{Non-nested} (\code{nested=False})\\
+\midrule
+Levels observed $\Obs_\ell$ & $\{0,1,\dots,\ell\}$ & $\{\ell\}$\\
+Cost $\Cst_\ell$ & $C_\ell=c_0+\dots+c_\ell$ & $c_\ell$\\
+ALM function $F_\ell$ & $V_\ell(x)$ & $V_\ell(x)$ (same)\\
+ALM maximiser $x^\star_\ell$ & \multicolumn{2}{c}{identical, given the same model and screening pool}\\
+ALC function $F_\ell$ & $R_{\{0,\dots,\ell\}}(x)$ & $R_{\{\ell\}}(x)$\\
+ALC $\Sigma(x)$ & $(\ell+1)\times(\ell+1)$ matrix & scalar\\
+Data added at $x$ & $y_0(x),\dots,y_\ell(x)$ & $y_\ell(x)$ only\\
+\bottomrule
+\end{tabularx}
+\end{center}
+At $\ell=0$ the two rules coincide. The fit, the trajectories, $V_\ell$, $G$, the gradient recursion and
+the optimiser are the same in both.
+
+\subsection{ALM: only the cost changes}
+The two decisions use
+\begin{equation}
+  \mathrm{crit}^{\rm nest}_\ell=\frac{\max_xV_\ell(x)}{c_0+\dots+c_\ell},\qquad
+  \mathrm{crit}^{\rm non}_\ell=\frac{\max_xV_\ell(x)}{c_\ell}
+  =\frac{C_\ell}{c_\ell}\,\mathrm{crit}^{\rm nest}_\ell\;\ge\;\mathrm{crit}^{\rm nest}_\ell .
+\end{equation}
+With two levels, level 1 is chosen over level 0 if and only if
+\begin{equation}
+  \frac{\max V_1}{\max V_0}>
+  \begin{cases}(c_0+c_1)/c_0&\text{nested},\\c_1/c_0&\text{non-nested}.\end{cases}
+\end{equation}
+For $c=(1,3)$ the thresholds are $4$ and $3$: single-level acquisition favours the high fidelity more.
+
+\subsection{ALC: the criterion itself changes}
+For two levels write $\Sigma_{kl}$ for the entries of \eqref{eq:Sigma} (noise included on the diagonal)
+and $c_{ik}=\widehat\Cov(f_1(x'_i),f_k(x))$.
+
+\paragraph{Non-nested.}
+\begin{equation}
+  \mathrm{crit}_0=\max_x\frac{1}{c_0}\,\frac1n\sum_i\frac{c_{i0}^2}{\Sigma_{00}},\qquad
+  \mathrm{crit}_1=\max_x\frac{1}{c_1}\,\frac1n\sum_i\frac{c_{i1}^2}{\Sigma_{11}}.
+\end{equation}
+\paragraph{Nested.} $\mathrm{crit}_0$ is the same, and
+\begin{equation}
+  \mathrm{crit}_1=\max_x\frac{1}{c_0+c_1}\,\frac1n\sum_{i=1}^n
+  \frac{c_{i0}^2\Sigma_{11}-2c_{i0}c_{i1}\Sigma_{01}+c_{i1}^2\Sigma_{00}}{\Sigma_{00}\Sigma_{11}-\Sigma_{01}^2},
+\end{equation}
+which by \eqref{eq:chain} is the gain from $y_0(x)$ plus the additional gain from $y_1(x)$.
+
+By \eqref{eq:props}, at every $x$ and with $\ell$ fixed,
+$R_{\{0,\dots,\ell\}}(x)\ge R_{\{\ell\}}(x)$, and $R_{\{0,\dots,\ell\}}(x)$ is non-decreasing in $\ell$.
+So a nested run gains at least as much information but also costs more. Unlike ALM, the maximiser
+$x^\star_\ell$ for $\ell\ge1$ generally differs between the two rules.
+
+In \eqref{eq:gradR}, $W$ and $\partial_jB$ have $\ell+1$ columns (nested) or one column (non-nested).
+
+\subsection{Updating the design}
+After choosing $(\ell^\star,x)$, each level $k\in\Obs_{\ell^\star}$ is evaluated, appended to $\D_k$, and
+charged $c_k$:
+\begin{equation}
+  \text{spent}\leftarrow\text{spent}+\sum_{k\in\Obs_{\ell^\star}\text{ evaluated}}c_k .
+\end{equation}
+\begin{itemize}[itemsep=2pt]
+  \item With \code{allow_repeats=False} (default), a level whose design already holds $x$ is skipped and not
+        charged. ``Holds'' means $|x_{nj}-x_j|\le10^{-8}+10^{-5}|x_j|$ for all $j$. If every level is
+        skipped, the loop stops.
+  \item Affordability in \eqref{eq:level} uses the full $\Cst_\ell$, even if some level would be skipped.
+  \item \code{allow_repeats=True} (for noisy oracles) evaluates again. This flag is independent of
+        \code{nested}.
+\end{itemize}
+
+\subsection{Points to keep in mind}
+These follow from the equations; their practical size was not measured for this note.
+\begin{enumerate}[itemsep=4pt]
+  \item \textbf{Non-nested runs at $\ell\ge1$ may be over-valued.} Data at level $\ell$ never update the
+        posteriors below $\ell$. Yet $V_\ell$ in ALM includes variance inherited from lower levels, and the
+        joint conditioning \eqref{eq:alc} treats $y_\ell(x)$ as informative about everything it covaries
+        with, including the lower-level functions at $x$. The refit will not use $y_\ell(x)$ that way.
+  \item \textbf{Nested ALM prices more than it scores.} The numerator is the variance at level $\ell$ alone,
+        while the cost pays for levels $0,\dots,\ell$. ALC counts all the observed levels.
+  \item \textbf{Different targets.} ALM at level $\ell$ looks at $f_\ell$ at the single point $x$, in level
+        $\ell$'s units. ALC at every level looks at $f_T$ over the whole reference set.
+\end{enumerate}
+
+%======================================================================
+\section{The complete loop}
+\begin{algorithm}[H]
+\caption{\code{active_learning_loop}}
+\begin{algorithmic}[1]
+\Require initial $\D_0,\dots,\D_{L-1}$, oracles, costs $c$, budget, criterion, \code{nested}
+\State spent $\gets0$ \Comment{the initial design is free}
+\Loop
+  \State fit a new model from scratch on $\D$ (hyperparameters and $S$ paths included)
+  \State $\mathcal A\gets\{\ell:\Cst_\ell\le\text{budget}-\text{spent}\}$; \textbf{if} $\mathcal A=\emptyset$ \textbf{then break}
+  \State draw the Sobol pool; \textbf{if} ALC \textbf{then} compute $G$ on $X_{\rm ref}$
+  \For{$\ell\in\mathcal A$}
+    \State $x^\star_\ell\gets$ multi-start L-BFGS-B maximiser of $F_\ell$
+    \State $\mathrm{crit}_\ell\gets F_\ell(x^\star_\ell)/\Cst_\ell$
+  \EndFor
+  \State $\ell^\star\gets\argmax_{\ell\in\mathcal A}\mathrm{crit}_\ell$; \quad $x\gets x^\star_{\ell^\star}$
+  \State evaluate and append $x$ at the levels in $\Obs_{\ell^\star}$; update spent
+  \State \textbf{if} nothing was added \textbf{then break}
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+Because the model is refitted each time, $p_\ell$, $\lambda_\ell$, $\eta_\ell$ and all draws change between
+iterations. The criterion is deterministic only within one decision.
+
+%======================================================================
+\appendix
+\section{Notation and code}
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Symbol} & \textbf{Code}\\
+\midrule
+$\ell$, $L$, $S$ & \code{level}, \code{model.L}, \code{model.samples}\\
+$V_\ell$, $\nabla V_\ell$ & \code{predict(...)[l]['var_epistemic']}, \code{model.epistemic_var_grad}\\
+$\mu_{\ell s}$, $h_{\ell s}$ & \code{mu_s}, \code{H_mat}\\
+$\sh_{\ell s}=Q_{\ell s}/(N_\ell+2a-2)$ & \code{Q_vec / (alpha_l - 2)}\\
+$z_{\ell s}$, $\nabla z_{\ell s}$ & \code{_evaluate_trajectories_at}, \code{latent_draws_grad}\\
+$\hat\beta_s,\hat\rho_s,g_s,\kappa_s$ & \code{Beta_hat}, \code{rho_hat}, \code{B_F}, \code{a_vec}\\
+$\sbar_k$, $G$ & \code{_noise_vars}, \code{alc_reference}\\
+$R_{\Obs}$, $\nabla R_{\Obs}$ & \code{alc_values}, \code{_alc_value_and_grad}\\
+$\Cst_\ell$, $\Obs_\ell$ & \code{_run_costs}, \code{_observed_levels}\\
+$x^\star_\ell$, $\delta$, $n_s$, $n_{\rm start}$ & \code{_multistart_max}, \code{min_sep}, \code{n_screen}, \code{n_starts}\\
+One decision; the loop & \code{alm_select}, \code{alc_select}; \code{active_learning_loop}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Settings in the experiments}
+As recorded in \code{CLAUDE.md}. All use $c=(1,3)$, $n_s=256$, $n_{\rm start}=3$, $\delta=0.05$, a
+non-linear two-level model and $S=250$.
+\begin{center}
+\begin{tabular}{@{}llllr@{}}
+\toprule
+Driver & Criteria & Acquisition & Repeats & Budget\\
+\midrule
+\code{alm_perdikaris.py} & ALM (vs RNAmf) & nested & no & 50\\
+\code{alm_park.py} & ALM (vs RNAmf) & nested & no & 30\\
+\code{alc_perdikaris.py} & ALM, ALC & nested & no & 50\\
+\code{alc_park.py} & ALM, ALC & nested & no & 30\\
+\code{al_noisy_perdikaris.py} & ALM, ALC & non-nested & yes & 50\\
+\code{al_noisy_park.py} & ALM, ALC & non-nested & yes & 30\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{How the equations were checked}
+The formulas were re-implemented from the fitted model's frequencies, draws and training data, and
+compared with the code on a 2-D, three-level toy problem ($S=60$, fixed $\lambda=10^{-3}$). Cases:
+non-linear links with nested and with non-nested designs, and linear links with a non-nested design.
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Comparison & Largest relative difference\\
+\midrule
+$V_\ell$ from \eqref{eq:V} vs \code{predict} & below $10^{-12}$\\
+$\nabla V_\ell$ from \eqref{eq:rec}, \eqref{eq:gradV} vs \code{epistemic_var_grad} & about $10^{-12}$ or less\\
+$\nabla V_\ell$ vs finite differences & below $10^{-8}$\\
+$R_{\Obs}$ as the sum over $i$ in \eqref{eq:alc} vs \code{alc_values} & below $10^{-13}$\\
+ALC gradient (code) vs finite differences & below $10^{-7}$\\
+Decomposition \eqref{eq:chain} & below $10^{-15}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The orderings in \eqref{eq:props} held at all test points, and ALM returned the same $x^\star_\ell$ under
+both acquisition rules, with criteria differing by exactly $C_\ell/c_\ell$.
+
+\end{document}

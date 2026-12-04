@@ -1,0 +1,704 @@
+    \documentclass[11pt]{article}
+    \usepackage[margin=1in]{geometry}
+    \usepackage{graphicx} 
+    \usepackage{amsmath,amssymb,amsthm, amsfonts }
+    \usepackage{bm}
+    \usepackage{mathrsfs}
+    \usepackage{mathabx}
+    \usepackage{cases}
+
+    \usepackage[dvipsnames]{xcolor}
+    \usepackage{algorithm}
+    \usepackage{enumitem}
+    \usepackage{verbatim}
+    \usepackage{hyperref}
+    \usepackage{multicol}
+
+
+    \usepackage[english]{babel}
+    \usepackage{csquotes}
+    \usepackage[authoryear]{natbib} % Use [numbers] if you prefer numeric citations
+
+    
+    \title{Random Fourier Features for Multifidelity Gaussian Process Models}
+    \author{}
+    \date{}
+
+    \begin{document}
+    
+    \theoremstyle{plain}
+    \newtheorem{theorem}{Theorem}[section]
+    \newtheorem{proposition}[theorem]{Proposition}
+    \newtheorem{lemma}[theorem]{Lemma}
+    \newtheorem{corollary}[theorem]{Corollary}
+    
+    
+    \newcommand{\R}{\mathbb{R}}
+    \newcommand{\E}{\mathbb{E}}
+    \newcommand{\V}{\text{Var}}
+    \newcommand{\x}{\bm{x}}
+    \newcommand{\z}{\bm{z}}
+    \newcommand{\X}{\bm{X}}
+    \newcommand{\y}{\bm{y}}
+    \newcommand{\bb}{\bm{\beta}}
+    \newcommand{\bg}{\bm{\gamma}}
+    \newcommand{\bt}{\bm{\theta}}
+    \newcommand{\bmu}{\bm{\mu}}
+    
+    \maketitle    
+
+    \begin{abstract}
+    Abstract
+    \end{abstract}
+
+    \section{Introduction}
+
+    \section{Multi-fidelity Models}\label{MFM}
+    In this Section, we review the current models used in a multi-fidelity setting. First, in Subsection \ref{setup}, we provide an overview of the model setup for multi-fidelity models. After that, Subsection \ref{Linear} covers classical autoregressive models, whose strength lies in modeling high-fidelity models that are linearly correlated with the low-fidelity model. Subsection \ref{nonlinear} focuses on the nonlinear multi-fidelity models that excel in capturing the behavior of experiments where the relation between the low- and high-fidelity computer codes is complex.
+
+    \subsection{Multi-fidelity Models Setup}\label{setup}
+    Let $F_l(\x):\mathcal{X}\subset \R^d \rightarrow \R$ be the scalar output of the computer code at level $l$ for $1\leq l \leq L$ different levels of fidelity. As the fidelity increases, the computer code produces a more accurate output but at the expense of computational cost.   Suppose we have $L$ levels of information sources producing outputs $\mathbf{y}_l = (y_{l,i})_{i=1}^{n _l}$ at input locations $\X_l=\{\x_{l,i}\}_{i=1}^{n_l}\subset \mathcal{X}$ for $l=1,\ldots L$.  We organize the observed data as $\mathcal{D}_l = (\X_l,\y_l)$. Some of the models presented in the next sections assume that the input designs are nested across fidelity levels, that is,
+    \begin{equation}\label{eq 2.1.1}
+    \X_L\subseteq \X_{L-1}\subseteq\cdots\subseteq \X_1.    
+    \end{equation} 
+   
+    \subsection{The Autoregressive Models}\label{Linear}
+     The classical approach for the Autoregressive model is proposed in \cite{kennedy2000predicting}, which is given by
+    \begin{equation}\label{eq 2.2.1}
+    \begin{cases}
+    F_1(\x) = Z_1(\x),\\
+    F_l(\x) = \rho_{l-1}(\x)F_{l-1}(\x) + Z_l(\x), \\
+    F_{l-1}(\x) \perp Z_l(\x) \quad \text{ for } l=2, \ldots, L,
+    \end{cases}        
+    \end{equation}
+    where
+    \begin{equation}\label{eq 2.2.2}
+    Z_l(\x) \sim \mathcal{GP}\left(\mu_l,\tau_l^2 k_l(\x,\x';\eta_l)\right)  \quad \text{ for } l=1, \ldots, L,    
+    \end{equation}
+    with mean $\mu_l$, correlation function given by the kernel $k_l$ with hyperparameter $\eta_l$ and variance $\tau_l^2$. $\rho_{l-1}(\x)$ quantifies the correlation between the model outputs $\y_l$ and $\y_{l-1}$ and it is handled differently across the different models. For instance, \cite{kennedy2000predicting} assume $\rho_{l-1}(\x)$ to be a constant unknown. The other two popular autoregressive models are \cite{legratiet2014recursive} and \cite{qian2008bayesian}. The first model introduces a faster recursive formulation to compute the posterior of $F_l(\x)$ more efficiently. This is achieved by replacing the GP prior $F_{l-1}(\x)$ appearing in equation (\ref{eq 2.2.1}) with the GP posterior of the previous inference level, denoted by $\tilde{F}_{l-1}$. In their paper, they consider a more general $\rho_{l-1}(\x)  = g_l^T(\x)\bb_{\rho_l}$ where $g_l$ is a deterministic function. The latter model follows a  Bayesian Hierarchical Model and assumes $\rho_{l-1}(\x)$ is also a GP. This assumption for $\rho_{l-1}$ gives the model more flexibility to capture more complex relationships between fidelities.
+
+ 
+    \subsection{Nonlinear Multi-fidelity Models}\label{nonlinear}
+    Due to the nature of standard linear autoregressive models, they exhibit limitations when the relationship between low-fidelity and high-fidelity models is non-linear. To alleviate this problem, \cite{perdikaris2017nonlinear} and \cite{heo2024active} present nonlinear approaches that follow a similar hierarchical structure. Let 
+    \begin{equation}\label{eq 2.3.1}
+    \begin{cases}
+    F_1(\x) = W_1(\x),\\
+    F_l(\x) = W_l(\x, F_{l-1}(\x)) \quad \text{ for } l=2, \ldots, L,
+    \end{cases}        
+    \end{equation}
+    where
+    \begin{equation}\label{eq 2.3.2}
+    W_l(\z) \sim \mathcal{GP}\left(\mu_l,\tau_l^2 k_l(\z,\z';\eta_l)\right)  \quad \text{ for } l=1, \ldots, L,    
+    \end{equation}
+    for $\z=(\x,y)\in \R^{d+1}$, and $k_l$ is a positive-definite kernel. The primary distinction lies in the kernel selection and the inference procedure. \cite{perdikaris2017nonlinear} considered 
+    \begin{equation*}
+    k_l(\z, \z';\eta_l) = k_{l1}(\x, \x';\eta_{l1}) k_{l2}(F_{l-1}(\x), F_{l-1}(\x');\eta_{l2})  +  k_{l3}(\x, \x';\eta_{l3})    
+    \end{equation*}
+    where the kernels $k_{l1}, k_{l2},$ and $k_{l3}$ are valid covariance functions. This formulation preserves additive trends alongside the multiplicative autoregressive structure at the kernel level (using a squared exponential kernel in the original work). For prediction, however, they are limited to Monte Carlo integration, requiring samples for every level to propagate the posterior distribution $\tilde{F}_{l}(\x)$. On the other hand, \cite{heo2024active} considered
+    \begin{equation}\label{eq 2.3.3}
+    k_l(\z, \z';\eta_l) = k_{l1}(\x, \x';\eta_{l1}) k_{l2}(F_{l-1}(\x), F_{l-1}(\x');\eta_{l2})    
+    \end{equation}
+    thereby deriving closed-form analytical expressions for prediction when the kernels belong to the Gaussian or Matérn families. This nonlinear model encompasses the models shown in the previous section \ref{Linear}. For instance, if we take $W_l(\x,F_{l-1}(\x)) = \rho_{l-1}(\x)F_{l-1}(\x) + Z_{l}(\x)$, the model reduces to the models given by equation \ref{eq 2.2.1}.
+
+    \section{Random Fourier Features}\label{RFF}
+
+    It is well known that Gaussian processes show good versatility in modeling complex functions; however, they are computationally intensive and have poor scalability to large data due to the inversion of Gram matrices. In order to mitigate this computational limitation, \cite{Rahimi2007random} proposed a randomized construction called Random Fourier Features (RFF). In this section, we give a brief review of RFF.
+    
+    Let $k(\cdot, \cdot ; \eta):\R^d \times \R^d \rightarrow \R$ be a bounded, continuous, positive definite, translation-invariant kernel associated with the hyperparameter $\eta$, i.e., there
+    exists a positive definite function $\psi(\cdot;\eta):\R^d \rightarrow \R$ such  that $k(\x,\x';\eta) = \psi(\x - \x';\eta),
+    \x, \x'\in \R^d$ where $\psi$ is bounded and continuous on $\R^d$. By Bochner's theorem \cite[Theorem 6.6]{wendland2004scattered}, a properly scaled $\psi$
+    can be represented as the Fourier transform of a probability measure $\Lambda(\cdot\,|\,\eta)$ on $\R^d$, i.e.,
+    \begin{equation}\label{eq 3.1}
+    k(\x,\x';\eta) = \psi(\x- \x';\eta) = \int_{\R^d} e^{i\boldsymbol{\omega}^T(\x-\x')} \text{d}\Lambda(\boldsymbol{\omega}\,|\,\eta)  
+    = \int_{\R^d} \cos(\boldsymbol{\omega}^T(\x - \x'))\text{d}\Lambda(\boldsymbol{\omega}\,|\,\eta).
+    \end{equation}
+    The equality follows since $\psi$ is real and even. Based on eq ($\ref{eq 3.1}$), \cite{Rahimi2007random} proposed an approximation to $k$ by 
+    \begin{equation*}
+    \hat{k}(\x,\x';\eta) = \frac{1}{m}\sum_{i=1}^{m}\cos(\boldsymbol{\omega}_i^T(\x-\x')) = \langle \phi(\x;\eta), \phi(\x';\eta) \rangle_{\R^{2m}},
+    \end{equation*}
+    where $(\boldsymbol{\omega}_{i})_{i=1}^{m} \stackrel{\mathrm{i.i.d.}}{\sim}  \Lambda(\cdot\,|\,\eta)$ and
+    \begin{equation}\label{eq 3.2}
+    \phi(\x;\eta) = \frac{1}{\sqrt{m}}(\cos(\boldsymbol{\omega}_1^T \x),\ldots, \cos(\boldsymbol{\omega}_m^T \x), 
+    \sin(\boldsymbol{\omega}_1^T \x),\ldots, \sin(\boldsymbol{\omega}_m^T \x))   
+    \end{equation}
+    is called the random Fourier feature map.
+    
+    For instance, the squared exponential covariance function $\psi(\x;\eta) = \exp(- \sum_{k=1}^{d}\eta_k x_k^2)$, has a corresponding spectral probability measure given by the multivariate normal distribution, where $\boldsymbol{\omega} \sim \mathcal{N}(\mathbf{0}, 2\text{diag}(\eta_1, \ldots, \eta_d))$. Similarly, for the Mat\'ern kernel with smoothness $\nu\in\{3/2, 5/2\}$, $\Lambda(\cdot\,|\,\eta)$ is the multivariate $t$ distribution with $2\nu$ degrees of freedom and scale matrix $2\text{diag}(\eta_1, \ldots, \eta_d)$.
+
+    In our implementation, we replace the i.i.d.\ draws by randomized quasi-Monte Carlo points: we take $m$ points $\bm{u}_1,\ldots,\bm{u}_m$ of a scrambled Sobol sequence and map them to $\Lambda(\cdot\,|\,\eta)$ by the inverse-CDF transform. For the squared exponential kernel this gives $\omega_{ik} = \sqrt{2\eta_k}\,F^{-1}(u_{ik})$, where $F$ is the standard normal CDF. The base points $B\in\R^{m\times d}$ are drawn once, at unit scale, and rescaled as $\boldsymbol{\omega} = B\,\text{diag}(\sqrt{2\eta})$, so they stay fixed while $\eta$ is tuned. Quasi-Monte Carlo points cover the spectral measure more evenly than i.i.d.\ draws, which typically reduces the error of $\hat{k}$ for a given $m$.
+    
+    \section{Random Fourier Feature Multi-Fidelity Model}
+
+    In Subsection \ref{Model overview}, we introduce RFF-MFM, a new method that uses RFF, presented in section \ref{RFF}, to approximate the recursive multifidelity model defined in \cite{legratiet2014recursive} and \cite{heo2024active}, but also giving a simpler perspective of multi-fidelity models. In Subsection \ref{prediction & uncertainty} we explain how to make prediction and evaluate the uncertainty of the model previously constructed. Subsection \ref{Hyperparameter} deals with the estimation of the model hyperparameters.
+
+    \subsection{Model overview}\label{Model overview}
+
+
+    Following the model presented in eq $(\ref{eq 2.3.1})$, our approach is to approximate the covariance kernels associated with $W_1$, $W_l$ using random Fourier features, and consequently represent these Gaussian processes in finite-dimensional feature spaces. We call the model linear if following \cite{kennedy2000predicting} and \cite{legratiet2014recursive} we take
+    \begin{equation*}
+    F_l(\x) = W_l(\x,F_{l-1}(\x)) = \rho_{l-1}F_{l-1}(\x) + Z_{l}(\x) \quad \text{ for } l=2, \ldots, L,    
+    \end{equation*}
+    where 
+    \begin{equation*}
+    Z_l(\x)\sim\mathcal{GP}(0,\tau_l^2k_l(\x,\x';\eta_l)) \quad \text{ for } l=2, \ldots, L,
+    \end{equation*}
+    and nonlinear if we approximate the model defined by \cite{heo2024active} using 
+    \begin{equation*}
+    W_l(\x,F_{l-1}(\x)) \sim \mathcal{GP}\left(0,\tau_l^2k_l((\x,F_{l-1}(\x)),(\x',F_{l-1}(\x'));\eta_l)\right)  \quad \text{ for } l=2, \ldots, L
+    \end{equation*}
+    where $k_l$ is as in equation \ref{eq 2.3.3}. In both the linear and nonlinear cases we have $W_1(\x)\sim\mathcal{GP}(0,\tau_1^2k_1(\x,\x';\eta_1))$.
+    
+    For the kernels $k_l(\cdot;\eta_l)$ where $l=2,\ldots, L$, let
+    \begin{equation*}
+    \begin{cases}
+    \phi_l(\cdot \,;\,\eta_l):\mathbb{R}^{d}\rightarrow\mathbb{R}^{2m_l} \text{ if the  model is linear}    \\
+    \psi_l(\cdot \,;\,\eta_l):\mathbb{R}^{d+1}\rightarrow\mathbb{R}^{2m_l} \text{ if the  model is nonlinear}  .
+    \end{cases}
+    \end{equation*}
+    be its corresponding random Fourier feature map defined in eq (\ref{eq 3.2}), where $m_l$ is the number of frequencies. For $l=1$, the respective random Fourier feature map is shared between both models, that is $\psi_{1}(\cdot;\eta_1):=\phi_{1}(\cdot;\eta_1):\R^{d} \rightarrow \R^{2m_1}$. For now, we assume the hyperparameters $\eta_l$ are fixed. Tuning is presented in subsection \ref{Hyperparameter}.
+
+    Under the random Fourier features, the Gaussian processes are approximated by 
+    \begin{equation}\label{eq 4.1.1}
+    Z_l(\x)\approx z_l(\x) =\phi_l(\x)^T\bb_l \qquad l=2, \ldots, L,    
+    \end{equation}
+    for the linear case,
+    and
+    \begin{equation}\label{eq 4.1.2}
+    W_l(\x, F_{l-1}(\x))\approx f_l(\x) =w_l(\x, f_{l-1}(\x)) =\psi_l(\x, f_{l-1}(\x))^T\bg_l \qquad l=2, \ldots, L,    
+    \end{equation}
+    in the nonlinear case. The lowest fidelity computer simulator for both models is given by 
+    \begin{equation}\label{eq 4.1.3}
+    W_1(\x)\approx   f_1(\x) = w_1(\x) =\psi_1(\x)^T\bg_1 \; \text{ and } \; Z_1(\x)\approx  z_1(\x) =\phi_1(\x)^T\bg_1,
+    \end{equation}
+    Now that the notation is clear, we define the induced linear regression multifidelity model given by 
+    \begin{subnumcases}{f_l(\x) =} 
+        z_{l}(\x) + \rho_{l-1}f_{l-1}(\x) & \text{ if the model is linear} \label{eq 4.1.4a}\\
+        w_l(\x, f_{l-1}(\x))  &\text{ if the model is nonlinear,} \label{eq 4.1.4b}
+    \end{subnumcases}
+    for $l=2, \ldots, L$, where $z_l(\x)$ and $w_l(\x, f_{l-1}(\x))$ are given by eq (\ref{eq 4.1.1}) and  (\ref{eq 4.1.2}), respectively. The fidelity level $l=1$ is given by equation (\ref{eq 4.1.3}).  Notice we can rewrite the linear model in equation (\ref{eq 4.1.4a}) as
+    \begin{equation*}
+    \begin{split}
+    f_l(\x)  &= \begin{pmatrix}
+            \phi_l^T(\x)& f_{l-1}(\x)\end{pmatrix} \begin{pmatrix}
+           \bb_l \\ 
+           \rho_{l-1}
+	       \end{pmatrix}.
+    \end{split}
+    \end{equation*}
+    Set $\psi_l(\x,f_{l-1}(\x)) = \begin{pmatrix}
+            \phi_l(\x)&f_{l-1}(\x)\end{pmatrix}$
+    and $\bg_l = \begin{pmatrix}
+    \bb_l \\ 
+    \rho_{l-1}
+	\end{pmatrix} \in \R^{2m_l + 1}.$ Hence, we unify the notation of the linear and nonlinear model into the form of equation (\ref{eq 4.1.4b}). For $l\geq 2$, let 
+    \begin{equation*}
+    p_l = \begin{cases}
+    2m_l + 1 &\text{ if the  model is linear}    \\
+    2m_l  & \text{ if the  model is nonlinear} ,
+    \end{cases} 
+    \end{equation*}
+    \begin{equation*}
+    d_{\text{eff}} = \begin{cases}
+    d &\text{ if the  model is linear}    \\
+    d+1  & \text{ if the  model is nonlinear} ,
+    \end{cases}
+    \end{equation*}
+    and for $l=1$ both models share $d_{\text{eff}}=d$ and $p_{l}=2m_{l}$.
+    Let $\Psi_{l,k}$ be the $n_k\times p_l$ design matrix of the random feature map $\psi_{l}$, at the input $\X_k$. Set $\Psi_{l}=\Psi_{l,l}$. 
+    We assume that the data satisfies the assumption
+    \begin{equation*}
+    y_{l,i} = f_l(\x_{l,i}) + \epsilon_{l,i}  \quad \text{ for }i=1, \ldots, n_l, \text{ and } l=1, \ldots, L,  
+    \end{equation*}
+    where $\epsilon_{l,i} \sim \mathcal{N}(0, \sigma_l^2)$ and $\sigma_l^2$ is unknown, or in matrix notation
+    \begin{equation*}
+    y_{l} = \Psi_l\bg_l + \epsilon_{l}  \quad \text{ where }\epsilon_{l} \sim \mathcal{N}(0, \sigma_l^2I_{n_l}),
+    \end{equation*}
+    for $l=1,\ldots, L$.
+    The idea is to fit the model sequentially, starting at the lowest fidelity model $f_1(\x)$, until we reach the highest fidelity $f_L(\x)$. We assign the priors 
+    \begin{equation*}
+    \bg_1\mid \sigma_1^2\sim\mathcal{N}(\bmu_1,\sigma_1^2\Sigma_1),    
+    \end{equation*}
+    and
+    \begin{equation*}
+    \bg_l \mid \Gamma_{l-1}, \sigma_l^2\sim\mathcal{N}\Big(\bmu_l , \sigma_l^2\Sigma_l \Big),
+    \end{equation*}
+    where $\bmu_l \in \R^{p_l}$ and $\Sigma_l \in \R^{p_l \times p_l}$ are given, and $\Gamma_{l-1}=(\bg_1,\ldots,\bg_{l-1})$ is a trajectory. Assign the inverse gamma hyperprior 
+    \begin{equation*}
+    \sigma_l^2 \sim \mathcal{IG}(a_l,b_l),
+    \end{equation*} where $a_l, b_l$ are given, for $l=1,\ldots L$. 
+    
+    For $l\geq 2$, the posterior distribution of $\bg_l$ conditioned on $\Gamma_{l-1}$ and $\sigma_l^2$ is
+    \begin{equation*}
+    \bg_l\mid\mathcal{D}_l, \Gamma_{l-1},\sigma_l^2 \sim \mathcal{N}(\hat{\bg}_l,\sigma_l^2K_l^{-1}),   
+    \end{equation*}
+    where
+    \begin{equation}\label{eq 4.1.5}
+    \hat{\bg}_l=K_l^{-1}\Big(\Psi_l^T\y_l + \Sigma_l^{-1}\bmu_l\Big) ,
+    \end{equation}
+    and $K_l = \Psi_l^T \Psi_l + \Sigma_l^{-1}.$ Alternatively, in the dual form we have
+    \begin{equation}\label{eq 4.1.6}
+    \hat{\bg}_l= \bmu_l + \Sigma_{l}\Psi_{l}^TM_{l}^{-1}\Big(\y_l - \Psi_l\bmu_l\Big),
+    \end{equation}
+    where $M_l=I_{n_l}+\Psi_l \Sigma_l\Psi_l^T$. For $l=1$, 
+    \begin{equation*}
+    \bg_1\mid\mathcal{D}_1,\sigma_1^2 \sim \mathcal{N}(\hat{\bg}_1,\sigma_1^2K_1^{-1}),   
+    \end{equation*}
+    however, the formulas in eq (\ref{eq 4.1.5}) and (\ref{eq 4.1.6}) still apply.
+    
+    For the hyperpriors $\sigma_l^2$ we have the posterior
+    \begin{equation*}
+    \sigma_l^2\mid \Gamma_{l-1},  \mathcal{D}_l \sim \mathcal{IG} \left(\alpha_l,\frac{Q_l}{2}\right),    
+    \end{equation*}
+    where $\alpha_l =\frac{n_l}{2} + a_l$ and $Q_l =(\y_l-\Psi_l\bmu_l)^TM_l^{-1}(\y_l-\Psi_l\bmu_l) +2b_l$, and for $l=1$
+    \begin{equation*}
+    \sigma_1^2\mid \mathcal{D}_1 \sim \mathcal{IG} \left(\alpha_1,\frac{Q_1}{2}\right).   
+    \end{equation*}
+    Notice that for every layer $l$ we require $n_l + 2a_l > 2$. Integrating out $\sigma_l^2$ in the posterior distribution of $\bg_l$ results in
+    \begin{equation*}
+        \bg_l\mid\mathcal{D}_l, \Gamma_{l-1} \sim t_{n_l+2a_l}(\hat{\bg}_l,\frac{Q_l}{n_l+2a_l}K_l^{-1}).
+    \end{equation*}
+    \subsection{Prediction and Uncertainty}\label{prediction & uncertainty}
+    Here we assume sequential (modular) inference: uncertainty is propagated from lower fidelity levels to higher ones, but not in the opposite direction. This Bayesian method is referred to in the literature as modular Bayesian inference or cut models \cite{bayarri2009modularization}, \cite{jacob2017better} and \cite{plummer2014cuts}. Writing $\bt_l = (\bg_l, \sigma_l^2)$, for level $l=2, \ldots, L$ we have
+    \begin{equation*}
+    p_{\text{cut}}(\bt_{1}, \cdots, \bt_l \mid \mathcal{D}_l, \ldots, \mathcal{D}_1) = p(\bt_1\mid \mathcal{D}_1) \prod\limits_{i=2}^{l}p(\bt_i \mid \bt_{i-1}, \ldots, \bt_1, \mathcal{D}_{i}).
+    \end{equation*}
+    We write $\E_{\text{cut}}$ and $\V_{\text{cut}}$ for expectation and variance under $p_{\text{cut}}$. We also write $\Gamma_{l}= (\bg_1, \ldots, \bg_l)$ for the trajectories of weights up to level $l$.
+    
+    Let $\x_{*}\in \R^d$ be a new input. For $s=1, \ldots, S$ we draw one trajectory $\Gamma_{L}^{(s)} = (\bg_1^{(s)}, \ldots,\bg_L^{(s)})$ from $p_{\text{cut}}$ by ancestral sampling.\\
+    \textit{Level 1}. Draw
+    \begin{equation*}
+    \bg_{1}^{(s)} \sim  t_{n_1+2a_1}\Big(\hat{\bg}_1, \frac{Q_1}{n_1 + 2 a_1}K_1^{-1}\Big),   
+    \end{equation*}
+    and set $f_{1}^{(s)}(\x) = \psi_1(\x)^T\bg_1^{(s)}.$\\
+    \textit{Level l=}$2,\ldots, L$. Given $\Gamma_{l-1}^{(s)}$, the function $f_{l-1}^{(s)}(\cdot)$ is known. Build the design matrix $\Psi_{l}^{(s)}$ at $\X_l$ using $f_{l-1}^{(s)}(\X_l)$, and compute $K_l^{(s)}, \hat{\bg}_{l}^{(s)}$ and $Q_{l}^{(s)}$ from it. Then draw
+    \begin{equation*}
+    \bg_l^{(s)}\sim t_{n_l+2a_l}\Big(\hat{\bg}_l^{(s)}, \frac{Q_l^{(s)}}{n_l + 2 a_l}(K_l^{(s)})^{-1}\Big).    
+    \end{equation*}
+    At level $1$ the mean is exact 
+    \begin{equation*}
+    \E[f_{1}(\x_{*}) \mid \mathcal{D}_1 ] = \psi_1(\x_{*})^T\hat{\bg}_1.
+    \end{equation*}
+    For $l\geq 2$, write $\mu_{l}^{(s)}(\x_{*}) = \psi_l^{(s)}(\x_{*})^T \hat{\bg}_{l}^{(s)}$ for the conditional mean along trajectory $s$. By the law of total expectation
+    \begin{equation*}
+    \E_{\text{cut}}[f_{l}(\x_{*})] = \E_{\Gamma_{l-1}}\Big[\E[f_{l}(\x_*)\mid \Gamma_{l-1}, \mathcal{D}_{l}]\Big] = \E_{\Gamma_{l-1}}\Big[\psi_{l}(\x_{*})^T\hat{\bg}_l\Big] \approx \hat{f}_{l}(\x_{*}) = \frac{1}{S}\sum\limits_{s=1}^{S}\mu_{l}^{(s)}(\x_{*}).
+    \end{equation*}
+
+    Since $\bg_1\mid \mathcal{D}_{1}$ is a $t_{n_1 + 2a_1}$ with scale matrix $\frac{Q_1}{n_1 + 2a_1}K_1^{-1}$, the posterior variance at level $1$ is
+    \begin{equation*}
+    \V(f_1(\x_*)\mid \mathcal{D}_1) = \frac{Q_1}{2(\alpha_1 - 1)} h_1(\x_{*}),
+    \end{equation*}
+    where 
+    \begin{equation*}
+    h_1(\x_{*}) = \psi_{1}(\x_{*})^TK_{1}^{-1}\psi_{1}(\x_{*}).    
+    \end{equation*}
+    A new observation at $\x_{*}$ is $y_{l,*} = f_{l}(\x_{*}) + \epsilon_{*}$, where $\epsilon_{*}\mid \sigma_{l}^2 \sim \mathcal{N}(0, \sigma_l^2)$ is independent of the data. Conditionally on $\sigma_1^2$, the two terms of $y_{1,*}$ have variance $\sigma_1^2h_1$ and $\sigma_1^2$. Since $\E[\sigma_1^2 \mid \mathcal{D}_1] = \frac{Q_1}{2(\alpha_1 - 1)}$, this gives
+    \begin{equation*}
+    \V(y_1(\x_*)\mid \mathcal{D}_1) = \frac{Q_1}{2(\alpha_1 - 1)} \Big(1+h_1(\x_{*})\Big).
+    \end{equation*}
+    Conditioning on the lower trajectory and applying the law of total variance we can compute the posterior variance at level $l\ge 2$
+    \begin{equation*} 
+    \begin{split}
+    \V_{\text{cut}}(f_{l}(\x_{*})) &= \E_{\Gamma_{l-1}}\Big[\V\Big(f_{l}(\x_{*})\mid \Gamma_{l-1}, \mathcal{D}_{l}\Big)\Big] + \V_{\Gamma_{l-1}}\Big(\E\Big[f_{l}(\x_{*}) \mid \Gamma_{l-1}, \mathcal{D}_{l}\Big]\Big) \\
+     &= \E_{\Gamma_{l-1}}\Big[\frac{Q_{l}}{2(\alpha_l - 1)}h_l(\x_{*})\Big] + \V_{\Gamma_{l-1}}\Big(\psi_{l}(\x_{*})^T\hat{\bg}_{l}\Big), \\
+    \end{split}
+    \end{equation*}
+    where
+    \begin{equation*}
+    h_l(\x_{*}) = \psi_{l}(\x_{*})^TK_{l}^{-1}\psi_{l}(\x_{*}).   
+    \end{equation*}
+    We approximate the two terms along the trajectories
+    \begin{equation*}
+    \E_{\Gamma_{l-1}}\Big[\frac{Q_l}{2(\alpha_l - 1)} h_l(\x_{*})\Big] \approx \frac{1}{S}\sum\limits_{s=1}^{S}\frac{Q_l^{(s)}} {2(\alpha_l - 1)} h_l^{(s)}(\x_{*}), \qquad h_{l}^{(s)}(\x_{*})=\psi_{l}^{(s)}(\x_{*})^T(K_l^{(s)})^{-1}\psi_{l}^{(s)}(\x_{*}),
+    \end{equation*}
+    and
+    \begin{equation*}
+    \V_{\Gamma_{l-1}}(\psi_{l}(\x_{*})^T\hat{\bg}_l) \approx \frac{1}{S}\sum\limits_{s=1}^{S} \Big(\mu_{l}^{(s)}(\x_{*}) - \hat{f}_{l}(\x_{*})\Big)^2.
+    \end{equation*}
+    The epistemic variance is 
+    \begin{equation}\label{eq 4.2.1} 
+    \begin{split}
+    \V_{\text{cut}}(f_{l}(\x_{*})\mid \mathcal{D}_{1}, \ldots, \mathcal{D}_{l})  \approx \frac{1}{S}\sum\limits_{s=1}^{S}\frac{Q_l^{(s)}} {2(\alpha_l - 1)}h_l^{(s)}(\x_{*}) + \frac{1}{S}\sum\limits_{s=1}^{S} \Big(\mu_{l}^{(s)}(\x_{*}) - \hat{f}_{l}(\x_{*})\Big)^2.
+    \end{split}
+    \end{equation}    
+    The posterior variance for a new observation adds $\E_{\text{cut}}[\sigma_{l}^2] = \E_{\Gamma_{l-1}}[\frac{Q_l}{2(\alpha_l - 1)}]:$
+    \begin{equation*} 
+    \begin{split}
+    \V_{\text{cut}}(y_{l}(\x_{*})\mid \mathcal{D}_{1}, \ldots, \mathcal{D}_{l})  \approx \frac{1}{S}\sum\limits_{s=1}^{S}\frac{Q_l^{(s)}} {2(\alpha_l - 1)} \Big(h_l^{(s)}(\x_{*}) + 1 \Big) + \frac{1}{S}\sum\limits_{s=1}^{S} \Big(\mu_{l}^{(s)}(\x_{*}) - \hat{f}_{l}(\x_{*})\Big)^2.
+    \end{split}
+    \end{equation*}
+    All these quantities are finite only if $n_l + 2a_l > 2$, at every level the chain passes through.
+    
+
+    \subsection{Hyperparameter Estimation}\label{Hyperparameter}
+
+    The hyperparameters $\eta$ are tuned sequentially. Moreover, we pick $\Sigma = \text{diag}(\frac{1}{\lambda}I_p, \tau_l)$ for the linear model and $\Sigma = \frac{1}{\lambda}I$ for the nonlinear model, and we also tune $\lambda$. We start with $(\eta_1,\lambda_1)$, the hyperparameters of the lowest fidelity, and conclude with the highest fidelity $(\eta_L,\lambda_L)$. Given our prior and hyperprior assumptions, we can derive a closed formula for the negative log marginal likelihood, which is depicted in Proposition \ref{prop 4.2.1}. For level $l\geq 2$, the matrix $K_l$ and scalar $Q_l$ are conditioned on the trajectory $\Gamma_{l-1}$ of the previous levels. To tune the hyperparameters efficiently, we adopt a plug-in approach and set $\Gamma_{l-1} = \hat{\Gamma}_{l-1}$. To find the optimal $(\eta_l,\lambda_l)$, we minimize $\mathcal{L}$ in $(\log_{10}\eta_l, \log_{10}\lambda_l)$ over a box using a screened multi-start L-BFGS-B. First, we evaluate $\mathcal{L}$ on a Latin hypercube of candidate points. Then we run L-BFGS-B from the best candidates, supplying the exact gradient given in Proposition \ref{prop 4.2.1}. We keep the best result.
+    \begin{proposition}\label{prop 4.2.1}
+    Given 
+    \begin{equation*}
+    \y \sim \mathcal{N}(\Psi\bg , \sigma ^2I_{n}),
+    \end{equation*}
+    with prior 
+    \begin{equation*}
+    \bg \mid  \sigma^2\sim\mathcal{N}\Big(\bmu , \sigma^2\Sigma \Big),
+    \end{equation*}
+    and hyperprior
+    \begin{equation*}
+    \sigma^2 \sim \mathcal{IG}(a,b),
+    \end{equation*}
+    Here we assume that $\bmu \in \R^{p}$, $\Sigma = \text{diag}(\frac{1}{\lambda}I_{p}, \tau)\in \R^{(p+1)\times (p+1)}$ for the linear model with $\tau$ given, and $\Sigma = \frac{1}{\lambda}I_{p}\in \R^{p\times p}$ for the nonlinear model. Also $a,b\in \R_{+}$ are given. Under these assumptions, the negative log marginal  likelihood $\mathcal{L}(\eta,\lambda)$ is a function $\mathcal{L}:(0,\infty)^{d_{\text{eff}}}\times (0, \infty)\rightarrow \R$ given by the formula
+    \begin{equation*}
+    \begin{split}
+    \mathcal{L}(\eta,\lambda) =-\log(p(\y\mid \eta, \lambda)) &= \frac{n}{2}\log(2\pi) + \frac{1}{2}\log\det(K) + \log(\Gamma(a)) \\
+    &+ (n/2 + a)\log(Q/2) + \frac{1}{2}\log \det (\Sigma) - a\log(b) - \log \Gamma(n/2 + a).     
+    \end{split}
+    \end{equation*}
+    where $K= \Psi^T\Psi + \Sigma^{-1}$, $Q=(\y-\Psi\bmu)^TM^{-1}(\y-\Psi\bmu) + 2b $ and $M= I_n + \Psi\Sigma\Psi^T$.
+    Moreover, assuming $\Psi$ is constructed using the Random Fourier map, with Gaussian or Matern kernel, then we can compute the gradient of the negative log marginal likelihood analytically giving
+    \begin{equation*}
+    \frac{\partial \mathcal{L}}{\partial \eta_j} =\frac{1}{2\eta_j}\Big(\tilde{\X}^T\tilde{M}\omega\Big)_{jj},
+    \end{equation*}
+    or in $\log_{10}\eta_j$ space
+    \begin{equation*}
+    \frac{\partial \mathcal{L}}{\partial \log_{10}\eta_j} =\frac{\ln(10)}{2}\Big(\tilde{\X}^T\tilde{M}\omega\Big)_{jj}.
+    \end{equation*}
+    
+    where $\tilde{\X} = \X$ if the model is linear and $\tilde{\X} = \begin{bmatrix}
+    \X & f(\X)
+    \end{bmatrix}$
+    if the model is nonlinear, where $f(\X)$ represents any of the models $f_{l-1}$ for $2\leq l \leq L$. The matrices $\tilde{M}$ and $G$ are defined as $\tilde{M} = G_{:,1:m}\odot
+    \frac{-1}{\sqrt{m}
+    }\sin(P) + G_{:,m+1:2m}\odot
+    \frac{1}{\sqrt{m}
+    }\cos(P)$, and
+    \begin{equation*}
+    G=\frac{1}{\lambda}M^{-1}\Psi - \frac{n+ 2a}{Q}   \alpha\hat{\bg}^T \in \R^{n\times p},
+    \end{equation*}
+    where $\odot$ represents the Hadamard product and $P = \tilde{X}\omega^T$. Also $\alpha = M^{-1} (\y - \Psi \bmu)$ and $\hat{\bg}$ is the mean of the posterior distribution of $\bg$. The gradient of $\mathcal{L}$ with respect to $\lambda$ is
+    \begin{equation*}
+    \frac{\partial \mathcal{L}}{\partial \lambda} = \frac{1}{2\lambda^2}\Big(\frac{n+2a}{Q}||\Psi^T \alpha||_2^2-\text{Tr}(\Psi^TM^{-1}\Psi) \Big)
+    \end{equation*}
+    or in $\log_{10}(\lambda)$ space
+    \begin{equation*}
+    \frac{\partial \mathcal{L}}{\partial \log_{10}(\lambda)} = \frac{\ln(10)}{2\lambda}\Big(\frac{n+2a}{Q}||\Psi^T \alpha||_2^2-\text{Tr}(\Psi^TM^{-1}\Psi) \Big).
+    \end{equation*}
+    
+    \end{proposition}
+
+    \section{Active Learning}
+
+    \subsection{Active Learning MacKay}
+
+    \begin{equation*}
+    \arg\max_{(l_{*},x_{*})} \frac{\V_{\text{cut}}(f_{l_{*}}(\x_{*})\mid \mathcal{D}_{1}, \ldots, \mathcal{D}_{l_{*}})}{C_{l_{*}}},
+    \end{equation*}
+    where $C_{l_{*}} = \sum\limits_{i=1}^{l_{*}}c_{i}$ if the design is nested and $C_{l_{*}} = c_{l_{*}}$ if the design is non-nested.
+    
+    \subsection{Active Learning Cohn}
+    
+    \section{Simulations}
+
+    \bibliographystyle{plainnat}   % Options: plainnat, abbrvnat, unsrtnat
+    \bibliography{references}
+
+    \newpage
+    
+    \appendix
+
+    \renewcommand{\thesection}{S\arabic{section}}
+
+    
+    \section{Supplementary}
+
+    \subsection{Primal and Dual Equivalence}\label{primal&dual}
+    Let $\Psi\in \R^{n\times p}$ be a design matrix and $\Sigma\in \R^{p\times p}$ positive definite. Using the Binomial inverse theorem we have
+    \begin{equation*}
+    (\Psi^T\Psi + \Sigma^{-1})^{-1} = \Sigma - \Sigma\Psi^T\Big(I_n + \Psi \Sigma \Psi^T\Big)^{-1}\Psi \Sigma.  
+    \end{equation*}
+    Set $K=\Psi^T\Psi + \Sigma^{-1}$ and $M=I + \Psi \Sigma \Psi^T$. Then
+    \begin{equation}\label{eq s1.1.1}
+    K^{-1} = \Sigma - \Sigma\Psi^TM^{-1}\Psi \Sigma.
+    \end{equation}
+    Moreover, with the Woodbury matrix identity we have
+    \begin{equation}\label{eq s1.1.2}
+    M^{-1} = I - \Psi K^{-1}\Psi^T.
+    \end{equation}
+    \subsection{Distributions}
+
+    Let 
+    \[\y\sim \mathcal{N}(\Psi\bg, \sigma^2I_n),\]
+    where $\Psi \in \R^{n\times p}$ and $\bg \in \R^{p}$. Assign the prior
+    \[\bg \mid \sigma^2 \sim \mathcal{N}(\bmu, \sigma^2 \Sigma),\]
+    where $\bmu\in \R^p$ and $\Sigma\in \R^{p\times p}$ are fixed, and the hyperprior
+    \[\sigma^2 \sim \mathcal{IG}(a,b),\]
+    with $a,b > 0$ given. The likelihood of $\y$ is
+    \[f(\y \mid \bg, \sigma^2,\Psi) = \frac{1}{(2\pi \sigma^2)^{n/2}} \exp\Big(-\frac{1}{2\sigma^2}(\y-\Psi\bg)^T(\y-\Psi\bg)\Big),\]
+    and the prior distribution of $\bg$ given $\sigma^2$ is
+    \[p(\bg \mid \sigma^2) = \frac{1}{(2\pi \sigma^2)^{p/2}\det(\Sigma)^{1/2}} \exp\Big(-\frac{1}{2\sigma^2}(\bg-\bmu)^T\Sigma^{-1}(\bg-\bmu)\Big).\]
+    The posterior distribution of $\bg$ given $\sigma^2$ is
+    \begin{equation}\label{eq s1.2.1}
+    \begin{split}
+    p(\bg \mid \sigma^2, \Psi, \y) &\propto  f(\y \mid \bg, \sigma^2,\Psi) p(\bg \mid \sigma^2) \\
+    & \propto \exp\Big(-\frac{1}{2\sigma^2}\Big[(\y-\Psi\bg)^T(\y-\Psi\bg) + (\bg-\bmu)^T\Sigma^{-1}(\bg-\bmu)\Big]\Big)
+    \end{split}
+    \end{equation}
+    Notice
+    \begin{equation*}
+    (\bg - \hat{\bg})^TK(\bg - \hat{\bg}) = \bg^T K \bg - 2\bg^T (\Psi^T \y + \Sigma^{-1}\bmu) + (\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu),
+    \end{equation*}
+    where $K$ is given in section \ref{primal&dual} and $\hat{\bg} = K^{-1}\Big(\Psi^T\y +\Sigma^{-1}\bmu\Big)$. Completing squares we obtain
+    \begin{equation}\label{eq s1.2.2}
+    \begin{split}
+    (\y-\Psi\bg)^T(\y-\Psi\bg) &+ (\bg-\bmu)^T\Sigma^{-1}(\bg-\bmu) = \y^T\y  - 2\bg^T \Psi^T \y + \bg^T\Psi^T\Psi \bg \\
+    &+\bg^T\Sigma^{-1}\bg - 2\bg^T\Sigma^{-1}\bmu + \bmu^T\Sigma^{-1}\bmu\\
+    &= \bg^T K \bg - 2\bg^T (\Psi^T \y + \Sigma^{-1}\bmu) + (\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu) \\
+    &- (\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)  + \y^T\y + \bmu^T\Sigma^{-1}\bmu \\
+    &= (\bg - \hat{\bg})^TK(\bg - \hat{\bg}) - (\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)  \\
+    & + \y^T\y + \bmu^T\Sigma^{-1}\bmu \\
+    \end{split}
+    \end{equation}
+    Substituting back in eq (\ref{eq s1.2.1}) results in
+    \begin{equation*}
+    \begin{split}
+     p(\bg \mid \sigma^2, \Psi, \y) &\propto  \exp\Big(-\frac{1}{2\sigma^2}\Big[ (\bg - \hat{\bg})^TK(\bg - \hat{\bg}) - (\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)  \\
+    & + \y^T\y + \bmu^T\Sigma^{-1}\bmu\Big]\Big) \\
+    & \propto \exp\Big(-\frac{1}{2\sigma^2}\Big[ (\bg - \hat{\bg})^TK(\bg - \hat{\bg})\Big]\Big).
+    \end{split}
+    \end{equation*}
+    Then 
+    \begin{equation*}
+    \bg \mid \sigma^2, \Psi, \y \sim \mathcal{N}(\hat{\bg}, \sigma^2 K^{-1}).
+    \end{equation*}
+    The hyperprior distribution is 
+    \begin{equation*}
+    p(\sigma^2) = \frac{b^a}{\Gamma(a) (\sigma^2)^{a+1}} \exp(\frac{-b}{\sigma^2})
+    \end{equation*}
+    We compute the likelihood of $\y$ given $\sigma^2$ integrating out $\bg$ using the completed squared in eq (\ref{eq s1.2.2})
+    \begin{equation*}
+    \begin{split}
+    p(\y \mid \sigma^2,  \Psi) &= \int_{\bg} f(\y \mid \bg, \sigma^2, \Psi) p(\bg \mid \sigma^2)d\bg  \\
+    & \propto \frac{1}{(\sigma^2)^{(n+p)/2}}\int_{\bg}\exp\Big(-\frac{1}{2\sigma^2}\Big[(\y-\Psi\bg)^T(\y-\Psi\bg) +(\bg-\bmu)^T\Sigma^{-1}(\bg-\bmu) \Big]\Big)d\bg\\
+    & \propto \frac{1}{(\sigma^2)^{(n+p)/2}}\Big[\int_{\bg}\exp\Big(-\frac{1}{2\sigma^2}\Big[(\bg - \hat{\bg})^TK(\bg - \hat{\bg})\Big) d\bg \Big] \\
+    &\times \exp\Big(-\frac{1}{2\sigma^2} \Big[ \y^T\y + \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)  \Big]\Big) \\
+    & \propto \frac{1}{(\sigma^2)^{n/2}}\exp\Big(-\frac{1}{2\sigma^2} \Big[ \y^T\y + \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)\Big]\Big).
+    \end{split}
+    \end{equation*}
+    Now we compute the posterior distribution of $\sigma^2$
+    \begin{equation}\label{eq s1.2.3}
+    \begin{split}
+    p(\sigma^2 \mid \Psi, \y) &\propto p(\y \mid \sigma^2, \Psi) p(\sigma^2) \\
+    &\propto  \frac{1}{(\sigma^2)^{n/2 + a + 1}}\exp\Big(-\frac{1}{2\sigma^2} \Big[ \y^T\y + \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu)  + 2b\Big]\Big)
+    \end{split}
+    \end{equation}
+    We prove 
+    \begin{equation*}
+    \begin{split}
+     \y^T\y + \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu) &=
+     (\y-\Psi\bmu)^T M^{-1}(\y-\Psi\bmu),
+    \end{split}    
+    \end{equation*}
+    where $M$ is given in Section \ref{primal&dual}. Expanding the left-hand side we obtain
+    \begin{equation*}
+    \begin{split}
+    \y^T\y &+ \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu) \\
+    &= \y^T\y + \bmu^T\Sigma^{-1} \bmu  - \y^T\Psi K^{-1}\Psi^T \y - 2 \y^T \Psi K^{-1}\Sigma^{-1}\bmu - \bmu^T\Sigma^{-1}K^{-1}\Sigma^{-1}\bmu.
+    \end{split}
+    \end{equation*}
+    Using eq ($\ref{eq s1.1.2}$) and the definition of $K$, we can compute the right side as follows 
+    \begin{equation*}
+    \begin{split}
+    (\y-\Psi\bmu)^TM^{-1}(\y-\Psi\bmu) &= \y^T\y -2\y^T \Psi \bmu + 2\y^T\Psi K^{-1}\Psi^T\Psi\bmu - \y^T\Psi K^{-1}\Psi^T \y  \\
+    &+ \bmu^T\Psi^T \Psi \bmu- \bmu^T \Psi^T \Psi K^{-1} \Psi^T \Psi \bmu \\
+    &= \y^T\y - 2\y^T \Psi K^{-1} \Sigma^{-1}\bmu - \y^T\Psi K^{-1}\Psi^T \y + \bmu^T \Psi^T \Psi \bmu \\
+    &- \bmu^T K \bmu + 2 \bmu^T \Sigma^{-1} \bmu - \bmu^T \Sigma^{-1}K^{-1}\Sigma^{-1} \bmu \\
+    &= \y^T\y + \bmu^T\Sigma^{-1} \bmu -(\Psi^T\y + \Sigma^{-1}\bmu)^T K^{-1} (\Psi^T \y + \Sigma^{-1}\bmu),
+    \end{split}
+    \end{equation*}
+    proving the equality. Hence, returning to eq $(\ref{eq s1.2.3})$ we obtain the distribution
+    \begin{equation*}
+    \begin{split}
+    p(\sigma^2 \mid \Psi, \y) &\propto \frac{1}{(\sigma^2)^{n/2 + a + 1}}\exp\Big(-\frac{1}{2\sigma^2} \Big[ (\y-\Psi\bmu)^T M^{-1}(\y-\Psi\bmu)  + 2b\Big]\Big).
+    \end{split}
+    \end{equation*}
+    Set $Q=(\y-\Psi\bmu)^T M^{-1}(\y-\Psi\bmu)+2b$, and $\alpha=n/2 + a $. Then
+    \begin{equation*}
+    \sigma^2 \mid \Psi, \y \sim \mathcal{IG}(\alpha, \frac{Q}{2}).   
+    \end{equation*}
+    Integrating out $\sigma^2$ we can find the posterior distribution $\bg$
+    \begin{equation*}
+    \begin{split}
+    p(\bg \mid \Psi,  \y ) &= \int_{\sigma^2}  p(\bg \mid \sigma^2,  \Psi, \y) p(\sigma^2 \mid \Psi, \y) d\sigma^2 \\
+    & \propto \int_{\sigma^2} \frac{1}{(\sigma^2)^{p/2 + n/2 + a + 1}} \exp\Big(-\frac{1}{\sigma^2}\Big[\frac{1}{2}(\bg - \hat{\bg})^TK(\bg - \hat{\bg}) +\frac{Q}{2}\Big] \Big)d\sigma^2 \\
+    & \propto \Big(\frac{1}{2}\Big[(\bg - \hat{\bg})^TK(\bg - \hat{\bg}) +Q\Big]\Big)^{-(p+n+2a)/2} \\
+    & \propto \Big(1 + \frac{1}{n+2a}(\bg - \hat{\bg})^T(n+2a)Q^{-1}K(\bg - \hat{\bg}) \Big)^{-(p+n+2a)/2}.
+    \end{split}
+    \end{equation*}
+    Therefore
+    \begin{equation*}
+    \bg \mid \Psi, \y \sim t_{n+2a}\Big(\hat{\bg}, \frac{Q}{n+2a}K^{-1} \Big)
+    \end{equation*}
+
+    \subsection{Proof Prop \ref{prop 4.2.1}}
+    Given the assumptions of proposition \ref{prop 4.2.1} and eq (\ref{eq s1.2.2}), using Tonelli's theorem we can compute $p(\y)$.
+    \begin{equation*}
+    \begin{split}
+    p(\y) & = \int\limits_{\sigma^2}\int\limits_{\bg} p(\y \mid \bg, \sigma^2) p(\bg \mid \sigma^2) p(\sigma^2) d\bg d\sigma^2  \\
+    &= \int\limits_{\sigma^2}\int\limits_{\bg} (2\pi\sigma^2)^{-n/2 - p/2} \det(\Sigma)^{-1/2} \exp\Big(-\frac{1}{2\sigma^2}\Big[(\bg - \hat{\bg})^TK(\bg - \hat{\bg}) \\
+    &- \hat{\bg}^TK \hat{\bg} + \y^T\y + \bmu^T \Sigma^{-1}\bmu\Big]\Big)p(\sigma^2) d\bg d\sigma^2\\
+    &= \int\limits_{\sigma^2} (2\pi\sigma^2)^{-n/2 - p/2}\det(\Sigma)^{-1/2}\exp\Big(-\frac{1}{2\sigma^2}\Big[- \hat{\bg}^TK \hat{\bg} + \y^T\y + \bmu^T \Sigma^{-1}\bmu\Big]\Big)\\
+    &\times\Big[\int\limits_{\bg}   \exp\Big(-\frac{1}{2\sigma^2}(\bg - \hat{\bg})^TK(\bg - \hat{\bg})\Big) d\bg \Big]  p(\sigma^2) d\sigma^2\\
+    &= \int\limits_{\sigma^2} \frac{b^a}{\Gamma(a)} (2\pi)^{-n/2} (\sigma^2)^{-n/2 -a - 1}\det(\Sigma)^{-1/2}\det(K)^{-1/2}\exp\Big(-\frac{1}{2\sigma^2}\Big[Q - 2b\Big]\Big) \times \exp\Big(\frac{-b}{\sigma^2}\Big)d\sigma^2\\
+    &= \frac{b^a}{\Gamma(a)} (2\pi)^{-n/2}\det(\Sigma)^{-1/2}\det(K)^{-1/2}\int\limits_{\sigma^2}  (\sigma^2)^{-n/2 -a - 1}\exp\Big(-\frac{Q}{2\sigma^2}\Big) d\sigma^2\\
+    &= (2\pi)^{-n/2} b^a\frac{\Gamma(n/2 + a)}{\Gamma(a)} \det(\Sigma)^{-1/2}\det(K)^{-1/2}\Big(\frac{Q}{2}\Big)^{-n/2 -a}.
+    \end{split}
+    \end{equation*}
+    Taking negative $\log$ we obtain
+    \begin{equation*}
+    \begin{split}
+    -\log(p(\y)) &= \frac{n}{2}\log(2\pi) + \frac{1}{2}\log\det(K) + \log(\Gamma(a)) \\
+    &+ (n/2 + a)\log(Q/2) + \frac{1}{2}\log \det (\Sigma) - a\log(b) - \log \Gamma(n/2 + a).     
+    \end{split}
+    \end{equation*}
+    Since $\Sigma$ is positive definite, by Sylvester's determinant identity we have $\log\det(K) + \log\det(\Sigma) = \log\det(M)$. Since $M$ and $Q$ are functions of $(\eta, \lambda)$, and assuming the original kernel $k$ is Gaussian or Matern, we can compute the derivative w.r.t the hyperparameters given the form of the random Fourier feature map. Set $\mathcal{L}(\eta, \lambda) = - \log(p(\y \mid \eta, \lambda))$. For $\tilde{\eta}\in \{\eta_1,\ldots, \eta_{d_{\text{eff}}}, \lambda\}$  we have
+    \begin{equation}\label{eq s1.3.1}
+    \frac{\partial \mathcal{L}}{\partial \tilde{\eta}} = \frac{1}{2} \frac{\partial}{\partial \tilde{\eta}} \log\det (M)+ \frac{\frac{n}{2}+ a}{Q} \frac{\partial Q}{\partial \tilde{\eta}}.
+    \end{equation}
+    We start by evaluating $\frac{\partial Q}{\partial \tilde{\eta}}$:
+    \begin{equation}\label{eq s1.3.2}
+    \frac{\partial Q}{\partial \tilde{\eta}} = -2(\y - \Psi \bmu)^T M^{-1} (\frac{\partial \Psi}{\partial \tilde{\eta}} \bmu) -(\y - \Psi \bmu)^TM^{-1}\frac{\partial M}{\partial \tilde{\eta}} M^{-1}(\y - \Psi \bmu). 
+    \end{equation}
+    Set $\alpha = M^{-1}(\y - \Psi \bmu)\in \R^{n\times 1}.$ Therefore eq $(\ref{eq s1.3.2})$ reduces to 
+    \begin{equation}\label{eq s1.3.10}
+    \frac{\partial Q}{\partial \tilde{\eta}} = -2\alpha^T (\frac{\partial \Psi}{\partial \tilde{\eta}} \bmu) -\alpha^T\frac{\partial M}{\partial \tilde{\eta}}\alpha.         
+    \end{equation}
+    For $\tilde{\eta} = \eta_j$ we have
+    \begin{equation}\label{eq s1.3.6}
+    \begin{split}
+    \frac{\partial M}{\partial \eta_j} &= \frac{1}{\lambda}\frac{\partial\Psi}{\partial \eta_j}\Psi^T + \frac{1}{\lambda}\Psi\frac{\partial\Psi^T}{\partial \eta_j},  
+    \end{split}
+    \end{equation}
+    and substituting back in eq (\ref{eq s1.3.10}) gives us
+    \begin{equation}\label{eq s1.3.12}
+    \begin{split}
+    \frac{\partial Q}{\partial \eta_j} &= -2\alpha^T (\frac{\partial \Psi}{\partial \eta_j} \bmu) - \alpha^T\Big(\frac{1}{\lambda}\frac{\partial\Psi}{\partial \eta_j}\Psi^T + \frac{1}{\lambda}\Psi\frac{\partial\Psi^T}{\partial \eta_j}\Big)\alpha \\
+    &= -2\alpha^T (\frac{\partial \Psi}{\partial \eta_j} \bmu) - \frac{2}{\lambda}\alpha^T\frac{\partial\Psi}{\partial \eta_j}\Psi^T\alpha = -2\alpha^T \frac{\partial \Psi}{\partial \eta_j} \Big(\bmu + \frac{1}{\lambda}\Psi^T\alpha\Big)  \\
+    &= -2\alpha^T \frac{\partial \Psi}{\partial \eta_j}\hat{\bg} = -2 \text{Tr}(\alpha^T \frac{\partial \Psi}{\partial \eta_j}\hat{\bg}) = -2 \text{Tr}(\hat{\bg}\alpha^T \frac{\partial \Psi}{\partial \eta_j})
+    \end{split}
+    \end{equation}
+    where $\hat{\bg}=\bmu + \frac{1}{\lambda}\Psi^T\alpha$. Now we evaluate $\frac{1}{2} \frac{\partial}{\partial \eta_j} \log\det (M)$
+    \begin{equation}\label{eq s1.3.11}
+    \begin{split}
+    \frac{1}{2} \frac{\partial}{\partial \eta_j} \log\det (M) & = \frac{1}{2}\text{Tr}(M^{-1}\frac{\partial M}{\partial \eta_j}) = \frac{1}{2\lambda}\text{Tr}(M^{-1}\frac{\partial }{\partial \eta_j}\Big(\Psi \Psi^T \Big)) \\
+    &= \frac{1}{2\lambda}\text{Tr}(M^{-1} \Big(\frac{\partial \Psi}{\partial \eta_j}\Psi^T + \Psi\frac{\partial \Psi^T}{\partial \eta_j}\Big)) = \frac{1}{\lambda}\text{Tr}(\Psi^TM^{-1} \frac{\partial \Psi}{\partial \eta_j}). \\
+    \end{split}
+    \end{equation}
+    Substituting eqs (\ref{eq s1.3.12}) and (\ref{eq s1.3.11}) back into eq (\ref{eq s1.3.1}) results in
+    \begin{equation}\label{eq s1.3.15}
+    \begin{split}
+    \frac{\partial \mathcal{L}}{\partial \eta_j} &= \frac{1}{\lambda}\text{Tr}(\Psi^TM^{-1} \frac{\partial \Psi}{\partial \eta_j}) - \frac{n+ 2a}{Q}   \text{Tr}(\hat{\bg}\alpha^T \frac{\partial \Psi}{\partial \eta_j}) \\
+    &= \text{Tr}\Big(\Big[\frac{1}{\lambda}\Psi^TM^{-1} - \frac{n+ 2a}{Q}   \hat{\bg}\alpha^T \Big]\frac{\partial \Psi}{\partial \eta_j}\Big) = \text{Tr}\Big(G^T\frac{\partial \Psi}{\partial \eta_j}\Big),
+    \end{split}
+    \end{equation}
+    where
+    \begin{equation*}
+    G=\frac{1}{\lambda}M^{-1}\Psi - \frac{n+ 2a}{Q}   \alpha\hat{\bg}^T \in \R^{n\times p}.
+    \end{equation*}
+    Let $\tilde{\X} \in \R^{n\times d_{\text{eff}}}$ denote $\X$ if the model is linear and $\begin{bmatrix}
+    \X & f(\X)
+    \end{bmatrix}$ for the nonlinear model. Since we assume that the kernel is Gaussian or Matern, we can take a base sample $B\in \R^{m\times d_{\text{eff}}}$ and fix it, and then scale it by the hyperparameter $\eta$ to obtain the frequency $\omega = B\text{diag}(\sqrt{2\eta})\in \R^{m\times d_{\text{eff}}}$. Let $P = \tilde{\X}\omega^T\in \R^{n\times m}$ be the projection matrix. Then we can rewrite the feature design matrix as
+    \begin{equation*}
+    \Phi(\tilde{X}, \omega) = \frac{1}{\sqrt{m}} (\cos(P), \sin(P)).
+    \end{equation*}
+    Notice that for the nonlinear model we use the notation $\Psi(\tilde{X}, \omega)$, however, for the linear model $\Phi(\tilde{X}, \omega)$ is inside $\Psi(\tilde{X}, \omega)$, that is,
+    \begin{equation*}
+    \Psi(\tilde{X}, \omega) = \begin{bmatrix}
+    \Phi(\tilde{X}, \omega) & f(\tilde{X})
+    \end{bmatrix},
+    \end{equation*}
+    where $f$ denotes a previous fidelity level. The gradient of $\Phi(\tilde{X}, \omega) $ w.r.t $P$ is
+    \begin{equation*}
+    \overline{\Phi}(\tilde{X}, \omega) = \frac{\partial \Phi}{\partial P}(\tilde{X}, \omega) = \frac{1}{\sqrt{m}}(-\sin(P), \cos(P)).  
+    \end{equation*}
+    The derivative of the projection $P$ w.r.t the hyperparameter $\eta_j$ is 
+    \begin{equation*}
+    \frac{\partial P}{\partial \eta_j} = \frac{\partial}{\partial \eta_j}(\tilde{\X}\text{diag}(\sqrt{2\eta})B^T) =  \tilde{\X}\frac{\partial}{\partial \eta_j}\text{diag}(\sqrt{2\eta})B^T =  \frac{1}{\sqrt{2\eta_j}}\tilde{\X}\bm{e}_j\bm{e}_j^TB^T =  \frac{1}{2\eta_j}\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T,
+    \end{equation*}
+    where $\bm{e}_j$ is the canonical unit vector with $1$ in the entry $j$ and $0$ otherwise. Using the chain rule, for the linear model we obtain
+    \begin{equation*}
+    \frac{\partial\Psi}{\partial \eta_j}  = \begin{pmatrix} 
+    \frac{1}{2\eta_j}\overline{\Phi}(\tilde{X}, \omega)\odot\begin{pmatrix}
+    \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T & \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T    
+    \end{pmatrix}  & 0_{n\times 1}
+    \end{pmatrix}.
+    \end{equation*}
+    For the nonlinear model we have
+    \begin{equation*}
+    \frac{\partial\Psi}{\partial \eta_j} = \frac{1}{2\eta_j}\overline{\Psi}(\tilde{X}, \omega)\odot\begin{bmatrix}
+    \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T & \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T    
+    \end{bmatrix}
+    \end{equation*} 
+    Notice that for both linear and nonlinear model we have 
+    \begin{equation*}
+    \begin{split}
+    \text{Tr}\Big(G^T \frac{\partial\Psi}{\partial \eta_j}\Big) & = \frac{1}{2\eta_j}\text{Tr}\Big((G_{:,1:2m})^T\Big[\overline{\Phi}(\tilde{X}, \omega)\odot\begin{bmatrix}
+    \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T & \tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T    
+    \end{bmatrix}\Big]\Big)    \\
+    &= \frac{1}{2\eta_j}\text{Tr}\Big((G_{:,1:2m})^T\begin{bmatrix}
+    -\frac{1}{\sqrt{m}
+    }\sin(P)\odot\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T & \frac{1}{\sqrt{m}
+    }\cos(P)\odot\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T    
+    \end{bmatrix}\Big) \\
+    &= \frac{1}{2\eta_j}\text{Tr}\Big((G_{:,1:m})^T\Big(
+    -\frac{1}{\sqrt{m}
+    }\sin(P)\odot\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T\Big) \Big)\\
+    &+ \frac{1}{2\eta_j}\text{Tr}\Big((G_{:,m+1:2m})^T\Big(
+    \frac{1}{\sqrt{m}
+    }\cos(P)\odot\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T    
+    \Big)  \Big) \\
+    &=  \frac{1}{2\eta_j}\text{Tr}\Big(-\frac{1}{\sqrt{m}
+    }\Big(G_{:,1:m}\odot
+    \sin(P)\Big)^T\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T \Big) \\
+    &+ \frac{1}{2\eta_j}\text{Tr}\Big(\frac{1}{\sqrt{m}
+    }\Big(G_{:,m+1:2m}\odot
+    \cos(P)\Big)^T\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T \Big) \\
+    &=  \frac{1}{2\eta_j}\text{Tr}\Big(\Big(G_{:,1:m}\odot
+    \frac{-1}{\sqrt{m}
+    }\sin(P) + G_{:,m+1:2m}\odot
+    \frac{1}{\sqrt{m}
+    }\cos(P)\Big)^T\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T \Big).
+    \end{split}
+    \end{equation*}
+    Set $\tilde{M} = G_{:,1:m}\odot
+    \frac{-1}{\sqrt{m}
+    }\sin(P) + G_{:,m+1:2m}\odot
+    \frac{1}{\sqrt{m}
+    }\cos(P)$. Then
+    \begin{equation*}
+    \begin{split}
+    \frac{\partial \mathcal{L}}{\partial \eta_j} & = \frac{1}{2\eta_j}\text{Tr}\Big(\tilde{M}^T\tilde{\X}\bm{e}_j\bm{e}_j^T\omega^T \Big) = \frac{1}{2\eta_j}\text{Tr}\Big(\bm{e}_j^T\omega^T\tilde{M}^T\tilde{\X}\bm{e}_j \Big)\\
+    &= \frac{1}{2\eta_j}\bm{e}_j^T\omega^T\tilde{M}^T\tilde{\X}\bm{e}_j = \frac{1}{2\eta_j}\bm{e}_j^T\tilde{\X}^T\tilde{M}\omega\bm{e}_j = \frac{1}{2\eta_j}\Big(\tilde{\X}^T\tilde{M}\omega\Big)_{jj}
+    \end{split}
+    \end{equation*}
+    The case for the hyperparameter $\lambda$ is computed as follows
+    \begin{equation}\label{eq s1.3.5}
+    \begin{split}
+    \frac{1}{2} \frac{\partial}{\partial \lambda} \log\det (M) & = \frac{1}{2}\text{Tr}(M^{-1}\frac{\partial M}{\partial \lambda}) = -\frac{1}{2\lambda^2}\text{Tr}(M^{-1}\Psi \Psi^T ) = -\frac{1}{2\lambda^2}\text{Tr}(\Psi^TM^{-1}\Psi).
+    \end{split}
+    \end{equation}
+    and $\frac{\partial M}{\partial \lambda}$  is
+    \begin{equation}\label{eq s1.3.3}
+    \begin{split}
+    \frac{\partial M}{\partial \lambda} &= -\frac{1}{\lambda^2}\Psi\Psi^T.
+    \end{split}
+    \end{equation}
+    Substituting eq (\ref{eq s1.3.3}) back into eq (\ref{eq s1.3.10}) gives us 
+    \begin{equation}\label{eq s1.3.4}
+    \frac{\partial Q}{\partial \lambda} = \frac{1}{\lambda^2}||\Psi^T \alpha||_2^2
+    \end{equation}
+    To conclude we substitute eq ($\ref{eq s1.3.4}$) and ($\ref{eq s1.3.5}$) into eq (\ref{eq s1.3.1}) obtaining the expected result.
+    \begin{equation*}
+    \frac{\partial \mathcal{L}}{\partial \lambda} = -\frac{1}{2\lambda^2}\text{Tr}(\Psi^TM^{-1}\Psi) + \frac{n+2a}{2\lambda^2Q}||\Psi^T \alpha||_2^2.
+    \end{equation*}
+
+    
+    \end{document}
+    

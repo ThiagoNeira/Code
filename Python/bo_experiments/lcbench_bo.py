@@ -1,0 +1,244 @@
+# lcbench_bo.py
+"""
+Stage P4 of the testing roadmap (bo/CLAUDE.md): replayed multi-fidelity BO on LCBench, with the
+replay harness of stage P3 (harness/replay.py). Every arm chooses among the 2000 stored
+configurations of a dataset; an evaluation looks up the stored validation balanced error.
+
+Setup (decided in P1-P3):
+  levels     L = 2, epochs {5, 51}; costs in epochs (5, 51); prefix observations, promotions restart
+  objective  validation balanced error at epoch 51, output transform log capped at 1 (model arms)
+  budget     30 full trainings = 1530 epochs per run, the initial design included
+  initial    MF arms: 8 full curves + 32 at epoch 5 (568 epochs); target-only arms: 11 full curves
+             (561 epochs), the same first 8 configurations. Shared by every arm of a replicate.
+  regret     final validation error of the recommendation minus the pool's best; test error also kept
+
+Arms (ARMS):
+  rff_mf_ei MF-RFF, linear L = 2 link, bo_settings.BAYES_BO (Gamma prior, m_min=300), MF-LogEI
+  rff_mfkg  the same MF-RFF with the pool MFKG (harness/replay.py; KG inputs from the coupled draws)
+  rff_l1    MF-RFF with one level (target only), LogEI
+  gp_mfkg   BoTorch SingleTaskMultiFidelityGP with the pool MFKG (exact discrete KG / cost)
+  gp_ei     BoTorch SingleTaskGP, qLogNEI, target only
+  random    random search at the target, starting with the 11 initial target configurations
+  hb2       Hyperband with rungs {5, 51}, eta = 3 (no initial design; the whole budget is its own)
+  hb4       Hyperband with rungs {2, 6, 17, 51}
+  bohb      BOHB (reimplementation of hpbandster's KDE config generator), rungs {2, 6, 17, 51}
+  dehb      DEHB (the `dehb` package), rungs {2, 6, 17, 51}
+The first pilot (Data/lcbench/bo/pilot_v1) names rff_mf_ei 'rff_mf' in its files. It also had gp_mf,
+the MF GP with augmented EI (MF-LogEI): it spent the whole budget after the initial design at epoch 5, so it was replaced by gp_mfkg.
+
+Each (dataset, replicate, arm) job is saved to Data/lcbench/bo/<out>/<dataset>_r<rep>_<arm>.json and
+skipped when it exists, so a stopped run resumes. Model arms also record the pool-wide
+recommendation (best predicted final error over all configurations, as MFKG assumes) as
+'regret_pool', a diagnostic. The summary prints the regret at half the budget and at the budget (median over datasets of the mean over replicates), per dataset group, and paired
+Wilcoxon tests across datasets.
+
+    python -m bo_experiments.lcbench_bo [--reps 10] [--workers 8] [--arms ...] [--datasets ...]
+                                       [--out NAME] [--pilot] [--summary]
+"""
+import sys, pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))  # Python/, so a plain `python <file>` also works
+import argparse
+import json
+import os
+import time
+import warnings
+
+import numpy as np
+from scipy.stats import wilcoxon
+
+from harness import lcbench as lc
+from paths import DATA
+
+EPOCHS = [5, 51]
+BUDGET = 30 * lc.FINAL                         # 1530 epochs
+N_FULL, N_LOW, N_SF = 8, 32, 11
+TRANSFORM = dict(kind='log', cap=1.0)
+ARMS = ('rff_mf_ei', 'rff_mfkg', 'rff_l1', 'gp_mfkg', 'gp_ei', 'random', 'hb2', 'hb4', 'bohb', 'dehb')
+MF_ARMS = ('rff_mf_ei', 'rff_mfkg', 'gp_mfkg')               # arms that choose the level
+HB_RUNGS = {'hb2': [5, 51], 'hb4': [2, 6, 17, 51], 'bohb': [2, 6, 17, 51], 'dehb': [2, 6, 17, 51]}
+PAIRS = [('rff_mf_ei', 'gp_ei'), ('rff_mfkg', 'gp_ei'), ('rff_mfkg', 'gp_mfkg'), ('rff_mfkg', 'rff_mf_ei'),
+         ('gp_mfkg', 'gp_ei'), ('rff_mf_ei', 'rff_l1'), ('rff_l1', 'gp_ei'), ('rff_mf_ei', 'random'),
+         ('rff_mf_ei', 'hb4'), ('rff_mf_ei', 'bohb'), ('rff_mf_ei', 'dehb'), ('rff_mfkg', 'bohb'), ('rff_mfkg', 'dehb'),
+         ('gp_ei', 'bohb'), ('gp_ei', 'dehb')]
+
+
+def design(ds_idx, rep, n):
+    """The shared initial design of a replicate: (MF init {level: indices}, target-only indices)."""
+    perm = np.random.default_rng([ds_idx, rep]).permutation(n)
+    return {1: perm[:N_FULL], 0: perm[N_FULL:N_FULL + N_LOW]}, perm[:N_SF]
+
+
+def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
+    """One arm on one replicate of one dataset; writes and returns its result dict."""
+    import torch       # in every job, before the model's BLAS runs: torch's DLLs fail to load otherwise (Windows),
+                       # and a loky worker may run a torch arm after an MF-RFF one
+    torch.set_num_threads(1)
+    from threadpoolctl import threadpool_limits
+    from harness.replay import Curves, run_rff, run_rff_mfkg, run_gp, random_search, hyperband, bohb, dehb
+    from model.MF_RFF_Bayes import MF_RFF_bayes
+    from bo_experiments.bo_settings import BAYES_BO
+
+    path = pathlib.Path(out_dir) / f"{name}_r{rep}_{arm}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    ds = lc.load(name)
+    C = Curves(ds['U'], lc.balanced_error(ds, 'val'), lc.balanced_error(ds, 'test'), EPOCHS)
+    init_mf, init_sf = design(ds_idx, rep, C.n)
+    seed = 1000 * rep + ds_idx
+    settings = dict(BAYES_BO, **({'n_samples': n_samples} if n_samples else {}))
+    t0 = time.perf_counter()
+    with threadpool_limits(limits=1, user_api='blas'):
+        if arm == 'rff_mf_ei':
+            mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
+            recs, info = run_rff(C, init_mf, BUDGET, mk, TRANSFORM, seed=seed)
+        elif arm == 'rff_mfkg':
+            mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
+            recs, info = run_rff_mfkg(C, init_mf, BUDGET, mk, TRANSFORM, seed=seed)
+        elif arm == 'rff_l1':
+            mk = lambda: MF_RFF_bayes(C.d, seed=seed, verbose=False, n_jobs=1, **settings)
+            recs, info = run_rff(C.target_only(), {0: init_sf}, BUDGET, mk, TRANSFORM, seed=seed)
+        elif arm == 'gp_mfkg':
+            recs, info = run_gp('mfkg', C, init_mf, BUDGET, TRANSFORM, seed=seed)
+        elif arm == 'gp_ei':
+            recs, info = run_gp('logei', C.target_only(), {0: init_sf}, BUDGET, TRANSFORM, seed=seed)
+        elif arm == 'random':
+            recs, info = random_search(C, init_sf, BUDGET, np.random.default_rng([seed, 3]))
+        elif arm == 'bohb':
+            recs, info = bohb(C, BUDGET, np.random.default_rng([seed, 7]), HB_RUNGS[arm])
+        elif arm == 'dehb':
+            recs, info = dehb(C, BUDGET, HB_RUNGS[arm], seed=seed)
+        elif arm in HB_RUNGS:
+            recs, info = hyperband(C, BUDGET, np.random.default_rng([seed, 4]), HB_RUNGS[arm])
+        else:
+            raise ValueError(f"unknown arm {arm!r}")
+    res = dict(dataset=name, rep=rep, arm=arm, time=time.perf_counter() - t0,
+               spent=[r['spent'] for r in recs], regret=[r['regret'] for r in recs],
+               test=[r['test'] for r in recs], index=[r['index'] for r in recs],
+               **({k: [r[k] for r in recs] for k in ('regret_pool', 'test_pool', 'index_pool')}
+                  if recs and 'regret_pool' in recs[0] else {}),
+               info={k: v for k, v in info.items() if k not in ('levels', 'chosen')},
+               chosen=[[int(i), int(l)] for i, l in info.get('chosen', [])],
+               levels=[int(l) for l in info.get('levels', [])])
+    res['info'] = {k: (float(v) if isinstance(v, (np.floating, float)) else v) for k, v in res['info'].items()}
+    path.write_text(json.dumps(res))
+    return res
+
+
+def at_cost(res, c):
+    """
+    (regret, test, pool-wide regret) of the last recommendation made with data costing at most c (NaN
+    before any; the pool-wide regret is NaN for arms without a model).
+    """
+    sp = np.asarray(res['spent'], float)
+    j = np.flatnonzero(sp <= c + 1e-9)
+    if not len(j):
+        return np.nan, np.nan, np.nan
+    k = j[-1]
+    return res['regret'][k], res['test'][k], (res['regret_pool'][k] if 'regret_pool' in res else np.nan)
+
+
+def summarize(results, groups):
+    arms = [a for a in ARMS if any(r['arm'] == a for r in results)]
+    names = sorted({r['dataset'] for r in results}, key=str.lower)
+    tab = {}
+    for r in results:
+        tab.setdefault((r['arm'], r['dataset']), []).append(r)
+    cuts = {'half': BUDGET / 2, 'budget': BUDGET}
+    # per (cut, arm, dataset): mean over replicates of regret, test error; plus time and levels
+    M = {}
+    for (a, n), rs in tab.items():
+        for cut, c in cuts.items():
+            v = np.array([at_cost(r, c) for r in rs], float)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)       # all-NaN columns (pool-wide of baselines)
+                M[(cut, a, n)] = np.nanmean(v, axis=0)
+    print(f"\n{len(names)} datasets, replicates per arm: "
+          + ", ".join(f"{a} {int(np.median([len(tab[(a, n)]) for n in names if (a, n) in tab]))}" for a in arms))
+    for gname, members in [('all', names)] + [(g, [n for n in names if n in groups.get(g, [])])
+                                              for g in ('informative', 'uninformative')]:
+        if not members:
+            continue
+        print(f"\n{gname} datasets ({len(members)}): median over datasets of the mean over replicates")
+        print(f"  {'arm':10s} {'regret@half':>12s} {'regret@B':>10s} {'test@B':>8s} {'pool-wide@B':>12s} "
+              f"{'time s':>8s} {'low-fid share':>14s}")
+        for a in arms:
+            rows = [n for n in members if (a, n) in tab]
+            if not rows:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                rp = np.nanmedian([M[('budget', a, n)][2] for n in rows])
+            rp = f"{rp:12.4f}" if np.isfinite(rp) else f"{'-':>12s}"
+            rh = np.nanmedian([M[('half', a, n)][0] for n in rows])
+            rb = np.nanmedian([M[('budget', a, n)][0] for n in rows])
+            tb = np.nanmedian([M[('budget', a, n)][1] for n in rows])
+            tm = np.median([np.mean([r['time'] for r in tab[(a, n)]]) for n in rows])
+            lv = [l for n in rows for r in tab[(a, n)] for l in r['levels']]
+            share = f"{np.mean(np.array(lv) == 0):.2f}" if lv and a in MF_ARMS else '-'
+            print(f"  {a:10s} {rh:12.4f} {rb:10.4f} {tb:8.4f} {rp} {tm:8.1f} {share:>14s}")
+        print("  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the")
+        print("   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)")
+        print(f"  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p")
+        for a, b in PAIRS:
+            if a not in arms or b not in arms:
+                continue
+            cells = []
+            for cut in cuts:
+                va = np.array([M[(cut, a, n)][0] for n in members if (a, n) in tab and (b, n) in tab])
+                vb = np.array([M[(cut, b, n)][0] for n in members if (a, n) in tab and (b, n) in tab])
+                ok = np.isfinite(va) & np.isfinite(vb)
+                diff = vb[ok] - va[ok]
+                p = wilcoxon(diff).pvalue if ok.sum() >= 6 and np.any(diff != 0) else np.nan
+                cells.append(f"{cut}: {int(np.sum(diff > 0)):2d}/{ok.sum():2d} (ties {int(np.sum(diff == 0))}) p={p:5.3f}")
+            print(f"    {a + ' vs ' + b:18s} " + "   ".join(cells))
+
+
+def load_results(out_dir):
+    return [json.loads(p.read_text()) for p in sorted(pathlib.Path(out_dir).glob("*.json"))]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--reps', type=int, default=10)
+    ap.add_argument('--workers', type=int, default=max(1, min(8, (os.cpu_count() or 4) - 2)))
+    ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
+    ap.add_argument('--datasets', nargs='+', default=None)
+    ap.add_argument('--out', default=None)
+    ap.add_argument('--n-samples', type=int, default=None, help="override BAYES_BO's n_samples (checks only)")
+    ap.add_argument('--pilot', action='store_true', help="2 datasets (adult, credit-g) x 3 replicates")
+    ap.add_argument('--summary', action='store_true', help="summarize the saved jobs and exit")
+    a = ap.parse_args()
+    names = lc.names()
+    if not names:
+        raise SystemExit("No Data/lcbench/*.npz: run `python -m bo_experiments.lcbench_fidelity --convert` first.")
+    groups = json.loads((DATA / "lcbench" / "fidelity.json").read_text()).get('groups', {})
+    idx = {n: i for i, n in enumerate(names)}
+    out_dir = DATA / "lcbench" / "bo" / (a.out or ('pilot' if a.pilot else 'main'))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if a.summary:
+        summarize(load_results(out_dir), groups)
+        return
+    if a.pilot:
+        names, a.reps = ['adult', 'credit-g'], 3
+    if a.datasets:
+        names = a.datasets
+    # slow arms first, so the pool stays busy at the end
+    order = {arm: i for i, arm in enumerate(('rff_mf_ei', 'rff_mfkg', 'gp_mfkg', 'gp_ei', 'rff_l1', 'dehb', 'bohb',
+                                               'random', 'hb2', 'hb4'))}
+    jobs = sorted([(n, idx[n], rep, arm, str(out_dir), a.n_samples)
+                   for n in names for rep in range(a.reps) for arm in a.arms], key=lambda j: order[j[3]])
+    todo = [j for j in jobs if not (out_dir / f"{j[0]}_r{j[2]}_{j[3]}.json").exists()]
+    print(f"P4 replayed BO: {len(names)} datasets x {a.reps} replicates x {len(a.arms)} arms = {len(jobs)} jobs "
+          f"({len(jobs) - len(todo)} saved), {a.workers} workers, budget {BUDGET} epochs -> {out_dir}", flush=True)
+    from joblib import Parallel, delayed
+    t0 = time.perf_counter()
+    for i, res in enumerate(Parallel(n_jobs=a.workers, backend='loky', return_as='generator_unordered')(
+            delayed(run_job)(*j) for j in todo)):
+        print(f"  {i + 1}/{len(todo)} {res['dataset']} r{res['rep']} {res['arm']}: regret {res['regret'][-1]:.4f}, "
+              f"{res['time']:.0f}s (elapsed {time.perf_counter() - t0:.0f}s)", flush=True)
+    summarize(load_results(out_dir), groups)
+    print(f"\nsaved under {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

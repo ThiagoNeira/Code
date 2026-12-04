@@ -125,7 +125,7 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
     - the linear L = 2 link as the single primary MF-RFF arm;
     - `bandwidth_prior='gamma'` and `m_min=300` in `BAYES_BO`, Gaussian kernel;
     - the non-linear arm dropped from the main run; possible later on the cluster with LogNormal + Matérn + m300.
-- **P3, replay code (former C1). Code done (Dec 2026); pilot pending:**
+- **P3, replay code (former C1). Code and pilot done (Dec 2026):**
   - **Pool mode** (`bo/loop.py`): `bo_select(..., candidates, cand_mask)` scores every allowed (candidate, level) pair exactly and returns the candidate's `index`. `candidate_mask(seen, mode)` gives the pairs worth evaluating: in prefix mode, levels above every observed one. `BayesOptMF(..., candidates=)` tracks `cand_seen`, and `tell(..., index=i)` records candidate i.
   - **Gradient-free moments** for pool scoring. `model.trajectory_moments` (approved model change) and `grad=False` in `ei_target`, `mf_ei` and `_log_aei_factors` give identical values. 2000 candidates take 0.24 s instead of 80 s.
   - **Replay harness** (`harness/replay.py`):
@@ -162,6 +162,28 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
     - BO overhead is not charged; replay counts epochs. For scale, LCBench's recorded training time has a median of about 12 s for 5 epochs and 126 s for 51 epochs (dataset medians). On adult the overhead of the MF model arms is about 9–13% (MF-RFF) and 21–33% (MF GP) of the training time of a 1530-epoch budget.
   - **Checks:** `bo_test` A2 (moments without gradients), 3f (pool mode) and phase 8 (replay, pool MFKG, BOHB, DEHB).
   - **Windows:** import torch before the model has run BLAS code, or torch's DLLs fail to load (`shm.dll`, WinError 127). `run_job` imports torch in every job, because a loky worker may run a GP job after an MF-RFF one; `bo_test` imports it at start for phases 6 and 8.
+  - **Pilot (4 Dec 2026, `Data/lcbench/bo/pilot/`; adult and credit-g × 3 replicates × 10 arms, 7 workers, about 32 min).** Mean over the 3 replicates of the final regret; "pool" is the pool-wide diagnostic; the epoch-5 share pools the decisions after the initial design over the two datasets and 3 replicates:
+
+    | Arm | adult | adult pool | credit-g | credit-g pool | time per run (s) | epoch-5 share |
+    |---|---|---|---|---|---|---|
+    | rff_mf_ei | 0.0029 | 0.0009 | 0.0469 | 0.0469 | 460 | 0.87 |
+    | rff_mfkg | 0.0008 | 0.0019 | 0.0478 | 0.0617 | 343 | 0.87 |
+    | rff_l1 | 0.0031 | 0.0020 | 0.0420 | 0.0420 | 11 | – |
+    | gp_mfkg | 0.0054 | 0.0084 | 0.0586 | 0.0517 | 824 | 0.96 |
+    | gp_ei | 0.0013 | 0.0075 | 0.0334 | 0.0405 | 16 | – |
+    | random | 0.0074 | – | 0.0500 | – | 0 | – |
+    | hb2 | 0.0049 | – | 0.0456 | – | 0 | – |
+    | hb4 | 0.0037 | – | 0.0555 | – | 0 | – |
+    | bohb | 0.0004 | – | 0.0432 | – | 0.1 | – |
+    | dehb | 0.0009 | – | 0.0500 | – | 1 | – |
+
+    - adult is in the informative group (epoch 5 predicts epoch 51 well), credit-g in the uninformative one. Two datasets × 3 replicates: nothing is significant; it is a sanity check and a cost estimate.
+    - **Same criterion, different surrogate: rff_mfkg beat gp_mfkg on both datasets** (at half and full budget), 2.4× faster.
+    - **gp_mfkg still nearly collapses:** 95% (credit-g) to 98% (adult) of its decisions at epoch 5; adult r0 made 192 of 192 at epoch 5 and no full run. Its pool-wide regret is no better (adult 0.0084), so the acquisition, not the in-sample recommendation rule, is the problem. Slowest arm: 9–23 min per run.
+    - The pool-wide diagnostic works as intended: adult r2 of rff_mf_ei made only 4 full runs and ended at 0.0076 in-sample, 0.0014 pool-wide.
+    - Multi-fidelity does not yet beat single fidelity: gp_ei has the best median, and rff_mf_ei beats rff_l1 on one of the two datasets. On credit-g the MF arms still spend about 80% of their decisions at the uninformative epoch 5. On adult they are competitive (rff_mfkg 0.0008 vs bohb 0.0004, dehb 0.0009).
+    - BOHB is the strongest model-free arm, then DEHB; both are much stronger than random search and Hyperband.
+    - **Projected full P4** (35 datasets × 10 replicates, 7 workers, from these run times): about 23 h on the laptop with all arms, about half of it gp_mfkg; about 11–12 h without gp_mfkg.
 - **P4, replayed BO.**
   - **Arms:** MF-RFF MF-LogEI (link from P2), MF-RFF MFKG, GP MFKG (replaced GP MF-LogEI after the first pilot), GP LogEI (single fidelity), MF-RFF with L = 1 and LogEI (free in replay), Hyperband (two rung sets), BOHB, DEHB, and random search.
   - **Budget:** equal for every arm, in full-training equivalents (30, as in stage D).

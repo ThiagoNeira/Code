@@ -18,6 +18,7 @@ Research code for an **L-level multi-fidelity Bayesian Random Fourier Feature (M
 | 5. Noisy, non-nested benchmarks | `benchmarks/noisy/` | `noisy_park.py`, `noisy_perdikaris.py` |
 | 6. AL experiments, nested and noise-free | `al_experiments/` | `alm_park.py`, `alm_perdikaris.py` (vs RNAmf); `alc_park.py`, `alc_perdikaris.py` (ALM vs ALC); `active_test.py` (checks) |
 | 7. AL experiments, noisy and non-nested | `al_experiments/` | `al_noisy_park.py`, `al_noisy_perdikaris.py` |
+| 8. Bayesian optimization (in progress, separate project) | `bo/`, `bo_experiments/` | `acq_math.py`, `acquisition.py` (EI, log EI, augmented multi-fidelity EI), `transforms.py`, `space.py`, `optimize.py`, `loop.py` (ask/tell loop); checks `bo_test.py`, study `m_min_study.py`; synthetic study `harness/bo_experiment.py`, `harness/bo_baselines.py`, drivers `bo_noisy_<fn>.py`; BoTorch baselines `harness/bo_gp.py`; HPO `harness/hpo_benchmarks.py`, `hpo_pd1.py`; LCBench replay (stage P) `harness/lcbench.py`, `lcbench_fidelity.py`, `lcbench_surrogate.py`, replay harness `harness/replay.py`, driver `lcbench_bo.py`. **See `bo/CLAUDE.md`** |
 | Paths | `Python/paths.py` | `ROOT` (= `Python/`), `DATA`, `PLOTS`, `under_root(p)` |
 
 Imports are absolute from `Python/`: `from model.MF_RFF_Bayes import MF_RFF_bayes`, `from al.active_learning import ...`, `from harness.experiment import run_experiment`, `from paths import DATA`. Dependencies point one way: drivers → `harness/` → `model/`, `al/`, `baselines/`. The only cross-folder driver imports are `al_noisy_<fn>.py` → `benchmarks/noisy/noisy_<fn>.py` (noise settings and models) and `alc_<fn>.py` → `alm_<fn>.py` (models).
@@ -57,8 +58,44 @@ Why the constraints:
 
 What needs what:
 - The core model (`MF_RFF_Bayes.py`, `rff_linear_algebra.py`, `features_full.py`) and `active_learning.py` need only numpy, scipy, joblib and threadpoolctl.
+- `bo/` needs the same and never imports `harness/`, so it runs in an env without GPy. `bo_experiments/bo_test.py` uses mpmath when present (it ships with sympy), and `m_min_study.py` adds a GPy reference when GPy is installed.
 - `active_test.py` also needs matplotlib.
 - `experiment.py` imports `NARGP`, `KO_model` and `One_shot_GP` at module level. So **every benchmark driver and every AL driver** (they import `experiment.py` through `alm_experiment.py`) needs GPy and emukit, even when it runs only MF-RFF.
+
+### GPU env for live-training HPO (`mfrff_gpu`)
+
+This is a separate env for the HPO roadmap in `bo/CLAUDE.md`. It holds MF-RFF and `bo/`, the BoTorch baselines, and the GNN, CNN and LLM training stacks. It has **no GPy or emukit**, because those need numpy < 2 and `datasets` (via pyarrow) needs numpy ≥ 2. So the benchmark and AL drivers stay in the env above.
+
+```
+conda create -n mfrff_gpu -c conda-forge python=3.11 "numpy>=2,<2.5" scipy joblib threadpoolctl matplotlib pandas scikit-learn
+conda activate mfrff_gpu
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install botorch torch_geometric transformers datasets peft accelerate
+pip install --no-deps dehb==0.1.2                  # DEHB baseline; --no-deps: it pins numpy<2
+pip install ConfigSpace loguru dask distributed    # DEHB's dependencies, keeping numpy 2
+python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_capability())"
+python -m bo_experiments.bo_test 1 2 3        # from Python/; see the gate note below
+```
+
+Verified working set (Windows, RTX 5070 Ti Laptop GPU, Dec 2026):
+
+| Package | Version | Needed by |
+|---|---|---|
+| python | 3.11.18 | everything |
+| numpy, scipy | 2.4.6, 1.17.1 (conda-forge, MKL BLAS) | everything |
+| joblib, threadpoolctl | 1.6.0, 3.8.0 | `MF_RFF_Bayes.py` |
+| matplotlib, pandas, scikit-learn | 3.11.2, 3.0.6, 1.9.1 | plots, result tables |
+| torch, torchvision | 2.11.0+cu128, 0.26.0+cu128 | training; BoTorch |
+| botorch (+ gpytorch) | 0.18.1 (1.15.2) | GP baselines (`SingleTaskMultiFidelityGP`, `SingleTaskGP`) |
+| torch_geometric | 2.8.1 | GNN tasks |
+| transformers, datasets, peft, accelerate | 5.25.1, 5.2.0, 0.22.0, 1.16.0 | LLM tasks |
+| dehb (+ ConfigSpace, loguru, dask, distributed) | 0.1.2 (1.2.2, 0.8.0, 2026.11.0) | DEHB baseline (`harness/replay.py`) |
+
+Notes:
+- **CUDA 12.8 wheels.** The RTX 50-series (Blackwell, compute capability 12.0) needs a torch build for CUDA ≥ 12.8. Older wheels install but cannot run kernels on the GPU. The torch download is about 3 GB, so the pip step takes several minutes.
+- **DEHB with numpy 2.** `dehb` 0.1.2 declares `numpy<2`; a plain `pip install dehb` downgrades numpy to 1.26 and breaks `datasets`/pyarrow. Install it with `--no-deps` as above; it runs fine on numpy 2.4.6 (`bo_test` phase 8, Q6), and `pip check` reports only that pin. hpbandster (the original BOHB) is not installed: it needs `netifaces` compiled from source; `harness/replay.py` reimplements BOHB's config generator instead.
+- **numpy 2 is safe for `bo/` and the model.** bo_test phases 1–3 give the same results under numpy 1.26.4 and 2.4.6, apart from the last few digits of the gradient errors.
+- **bo_test gate: 200/201 here.** The one failure is `G1 MF-log EI, level 1` (2.3e-4 vs tol 1e-4). It is finite-difference error, not a gradient bug. With this env's scipy/BLAS, one check point lands where corr(f₁, f_T) ≈ 1e-4, on the kink of log|cov| in α₁. There the central-difference error scales as h²: 2.3e-6 at h = 1e-7 and 1.4e-8 at h = 1e-8. The other 19 points agree to 3e-8 or better. `research_modelling` passes the same check (2.7e-6).
 
 ### R (data generation and the R baselines)
 
@@ -80,6 +117,7 @@ Envs on the `santh` machine (Nov 2026):
 - `research` (Python 3.12): no GPy or emukit.
 - **`research_modelling` (Python 3.10) is the working env**: numpy 1.26.4, scipy 1.15.3, GPy 1.13.2, emukit 0.5.1. KO, NARGP, GP and MF-RFF all fit and predict there.
   - Its unrelated `pydoe` 1.5.0 wants numpy ≥ 2.2.6, so `pip check` complains, and installing or upgrading `pydoe` would pull numpy 2 back in and break GPy. The project does not use `pydoe`.
+- **`mfrff_gpu` (Python 3.11, Dec 2026) is the env for live-training HPO:** numpy 2.4.6, torch 2.11.0+cu128 on the RTX 5070 Ti Laptop GPU, plus BoTorch, PyG and the Hugging Face stack. It has no GPy or emukit (see "GPU env for live-training HPO" above).
 - The R packages other than `glue` were not installed yet.
 
 ---
@@ -149,12 +187,14 @@ P = diag(`prec`) is the prior **precision**: [λ, …, λ], or [λ, …, λ, 1/�
 
 ### 1.4 Sizes and constructor
 
-- m_l = `_resolve_m(N_l, feature_mults[l])` = max(2, mult · min(⌊√N_l ln N_l⌋, ⌊N_l/2⌋ − 1)), and p_l = 2m_l. The default is `feature_mults = [3, 6, 6, …]`. The drivers' comment "m_l = _resolve_m(feature_mults[l] * N_l)" is stale.
-- **Every configuration in the drivers has p_l > N_l, so the dual (N × N) solver is the one that runs.** Examples:
+- m_l = max(`_resolve_m(N_l, feature_mults[l])`, `m_min[l]`), with `_resolve_m` = max(2, mult · min(⌊√N_l ln N_l⌋, ⌊N_l/2⌋ − 1)), and p_l = 2m_l. The default is `feature_mults = [3, 6, 6, …]` and no floor (`m_min=None`). The drivers' comment "m_l = _resolve_m(feature_mults[l] * N_l)" is stale.
+  - Small N gives very few features: p = 4 at N = 3 whatever the multiplier, and p = 2·mult at N = 4–5. `m_min` sets a floor for that regime (BO starts with few target points) without inflating p at large N, as a larger `feature_mults` would. With mult 6, `m_min=100` changes only fits with N_l < 36.
+- **The model is used in the dual (p > N) regime only.** It targets small designs, and every configuration must keep p_l > N_l at every level. Examples:
   - Perdikaris 50/14 with [10, 20]: p = 480 / 240.
   - Park 40/20 with [6, 10]: p = 228 / 180.
   - ALM Perdikaris 13/8 with [10, 20]: p = 100 / 120.
-- The primal (p × p) path is correct (it agrees with the dual one to about 1e-13), but the experiments essentially never exercise it.
+- **The primal (p ≤ N) path is legacy.** It comes from an early phase of the project and still agrees with the dual one to about 1e-13. It is kept for reference: don't delete it, but don't optimize, extend or rely on it. New code may assume the dual path. `fit` warns when some p_l ≤ N_l; treat that as a configuration error, and raise `feature_mults` or `m_min`.
+  - The formula alone keeps p > N only up to N ≈ 2100 at mult 3 and N ≈ 12 500 at mult 6, far beyond the designs used here.
 - m is re-derived from N at every `fit`, so p changes as AL adds points. p also varies per replicate, because `NestedX` changes the lower-level sizes (§3).
 
 `MF_RFF_bayes(d, *, ...)` keyword arguments:
@@ -176,6 +216,9 @@ P = diag(`prec`) is the prior **precision**: [λ, …, λ], or [λ, …, λ, 1/�
 | `freq_method` | `'sobol'` | `'sobol'`, `'mc'`, `'orthogonal'` |
 | `n_screen` | 5 | the LHS screening pool has `n_screen · n_restarts` points |
 | `local_frac` | 1.0 | number of L-BFGS-B runs = max(3, ⌈local_frac · n_restarts⌉), started from the best pool points |
+| `m_min` | None | floor on m_l: None (no floor), an int ≥ 2, or L values (None allowed per level). None reproduces earlier results bit for bit |
+| `bandwidth_prior` | None | hyperprior on the input length-scales ℓ_j = (2η_j)^{−1/2}: None (maximum-likelihood tuning, bit for bit as before), `'gamma'` (Gamma(3, 6), the prior of BoTorch's `SingleTaskMultiFidelityGP`), (shape, rate) or ('gamma', shape, rate) with shape > 1, `'lognormal'` (LogNormal(√2 + ½ log d, √3), BoTorch's `SingleTaskGP` default) or ('lognormal', mu, sigma). Stored as (kind, p1, p2). When set, every level is tuned by MAP (step 4). One prior for all levels and inputs; it assumes unit-cube inputs. Off by default here; BO uses `'gamma'` with `m_min=300` since P2 (`bo_settings.BAYES_BO`, bo/CLAUDE.md) |
+| `n_jobs` | −1 | joblib workers for the threaded per-trajectory loops of non-linear levels (`fit` and `predict`). Results do not depend on it; use a small value when training jobs share the machine |
 | `verbose` | True | print p_l per level |
 
 Fixed values: τ = 1e5 and a = b = 1e-6.
@@ -195,7 +238,7 @@ Fixed values: τ = 1e5 and a = b = 1e-6.
      - `f_loc[l]` and `f_scale[l]` are the mean and std of the plug-in f̂_{l−1} at **X_{l−1}**, the previous level's own inputs (a std below 1e-8 is replaced by 1).
      - The input is X_eff = [X_l, (f̂_{l−1}(X_l) − loc)/scale].
      - On level 0 and on linear levels, loc = 0 and scale = 1.
-   - Objective: the NLML of §1.2, minimized by `_multistart_lbfgsb`:
+   - Objective: the NLML of §1.2 (maximum likelihood), or with `bandwidth_prior` set, J = NLML + R (MAP, `_add_bandwidth_prior`). R is the negative log prior density (Gamma or LogNormal) of the d input length-scales ℓ_j = (2η_j)^{−1/2}, evaluated in ℓ without the Jacobian, as GPyTorch does (`_lengthscale_gamma_penalty`, `_lengthscale_lognormal_penalty`, looked up in `_PRIOR_PENALTIES`; value and gradient in log10 η). The f-input bandwidth of non-linear levels, λ and ρ are not penalized. Derivation and evidence: `docs/hyperprior_design.pdf`. The objective is minimized by `_multistart_lbfgsb`:
      - An LHS pool of max(n_restarts, n_screen·n_restarts) points (rng from `seeds_opt[l]`) is scored with the value-only NLML (`score_bayes`).
      - L-BFGS-B then runs from the best k starts (maxiter 300, ftol 1e-12, gtol 1e-7), using the exact gradient from `score_bayes_with_grad`.
      - A `LinAlgError`, `ValueError`, `FloatingPointError` or non-finite value becomes a penalty of 1e10.
@@ -266,11 +309,18 @@ Here Ψ_s = [Φ, f_s], P = diag(λ I_p, 1/τ) and F = Z_prev (N, S). Φ is facto
   - An int (negative values count from the top) returns `(mean, var, q_lo, q_hi[, samples])`, each of shape (N, 1).
   - Every call stores all levels in `last_predictions_`. Every level is always computed, so a call for level 0 still runs them all.
 
-### 1.9 Exact x-gradients for active learning
+### 1.9 Exact x-gradients for active learning and BO
 
 - `epistemic_var_grad(X, level=-1)` returns (var (n,), grad (n, d)): `predict`'s `var_epistemic` at `level` and its exact gradient. Everything is fixed after `fit`, so the variance is smooth in x. At level 0, var = c₀h₀ and ∇ = 2c₀ JᵀK⁻¹φ₀.
 - `latent_draws_grad(X, level=-1)` returns (Z_list, dZ_list) for k = 0..level. Z_list[k] (n, S) holds the centered, noise-free coupled draws of f_k, and dZ_list[k] (n, S, d) holds their gradients. ALC uses it.
-- Both are built on `_level0_draws_grad` and `_level_draws_grad(lvl, X, Z, dZ, need_var)`.
+- `trajectory_moments_grad(X, level=-1)` (for BO) returns, in one pass, a dict with:
+  - `Z`, `dZ`: the draws and gradients of `latent_draws_grad`;
+  - at `level`: each trajectory's conditional posterior of f_level, i.e. `mu` (centered) and `H` of shape (n, S′), their gradients `dmu`, `dH` of shape (n, S′, d), `c` (S′,) = Q_s/(N_l + 2a − 2), `nu` = N_l + 2a and `y_mean`.
+  - Given trajectory s, f_level(x) is Student-t with `nu` dof, location μ_s and variance c_s·H_s. So `mean` = mean_s μ_s + ȳ and `var_epistemic` = Var_s(μ_s) + mean_s(c_s H_s).
+  - S′ = S at levels ≥ 1. At level 0, S′ = 1: the closed-form posterior μ₀ = φ₀β̂₀ and h₀ (`_level0_moments_grad`).
+- `trajectory_moments(X, level=-1)` returns the same dict without gradients (`dZ` entries, `dmu`, `dH` are None), with values identical bit for bit. Both are thin wrappers of `_trajectory_moments(X, level, grad, caller)`; `grad=False` is passed down to `_level0_draws_grad`, `_level0_moments_grad` and `_level_draws_grad`, which then skip every Jacobian contraction. It is for scoring large candidate sets (BO pool mode, stage P3): 2000 LCBench configurations take about 0.24 s instead of about 80 s with gradients.
+- `mean_var_grad(X, level=-1)` returns (mean, var, dmean, dvar): `predict`'s `mean` and `var_epistemic` with their exact gradients, built from `trajectory_moments_grad`. The variance uses the same formulas as `epistemic_var_grad` and agrees with it to the last bit in the checks.
+- All four are built on `_level0_draws_grad` and `_level_draws_grad(lvl, X, Z, dZ, need_var)`.
   - `_level_draws_grad` carries (Z, ∇Z) up one level. With `need_var`, it also returns μ_s, H_s and their gradients.
   - Levels above `level` are not evaluated.
 - Chain rule, with J the Jacobian of a design row and c_s = Q_s/(α_l − 2):
@@ -279,11 +329,11 @@ Here Ψ_s = [Φ, f_s], P = diag(λ I_p, 1/τ) and F = Z_prev (N, S). Φ is facto
   - **Linear:** ∇μ_s = Jᵀβ̂_s + ρ̂_s∇Z_{l−1,s} and ∇Z_s = Jᵀβ_s + ρ_s∇Z_{l−1,s}. Also ∇H_s = ∇h₀ + 2·diff_s(∇Z_{l−1,s} − JᵀB_F,s)/a_s, with diff_s = Z_{l−1,s} − φB_F,s.
   - **Total:** ∇var_prop = (2/S)Σ_s(μ_s − μ̄)∇μ_s and ∇var_weights = (1/S)Σ_s c_s∇H_s.
 - The loop over s is serial, about 25 ms per call for one point at S = 250 on a non-linear level. For a few points that is cheaper than `predict`'s threaded loop.
-- **If `predict`'s variance formulas change, change these methods too, and rerun `active_test.py`.**
+- **If `predict`'s variance formulas change, change these methods too, and rerun `active_test.py` and `bo_experiments/bo_test.py`.**
 
 ### 1.10 `rff_linear_algebra.py` reference
 
-`Sigma` arguments are always the prior **precision** diagonal (a vector or a diagonal matrix). `_prior_diag` checks that it is finite and positive and otherwise raises `LinAlgError`, which the optimizer turns into the penalty. Every function switches on p ≤ N (primal) vs p > N (dual), and the two paths agree to about 1e-13.
+`Sigma` arguments are always the prior **precision** diagonal (a vector or a diagonal matrix). `_prior_diag` checks that it is finite and positive and otherwise raises `LinAlgError`, which the optimizer turns into the penalty. Every function switches on p ≤ N (primal) vs p > N (dual), and the two paths agree to about 1e-13. **Only the Dual column is in use (§1.4); the Primal column is legacy.**
 
 | Function | Primal (p ≤ N) | Dual (p > N) | Returns |
 |---|---|---|---|
@@ -354,7 +404,7 @@ NLML gradients. They are exact; checked against finite differences to about 1e-9
   - the columns of `X_eff` line up with the columns of `omega`.
 
   Adding a bias or intercept column, or changing the normalization, breaks values and gradients silently.
-- **Primal vs. dual switch.** `parameter_bayes`, `sample_weights_bayes`, `leverage_bayes` and `kinv_psi` branch on p ≤ N. Callers must pass the training design (`psi_train`) exactly when p > N and None otherwise, and the meaning of the `L` factor flips with it.
+- **Primal vs. dual switch.** `parameter_bayes`, `sample_weights_bayes`, `leverage_bayes` and `kinv_psi` branch on p ≤ N. Callers must pass the training design (`psi_train`) exactly when p > N and None otherwise, and the meaning of the `L` factor flips with it. Since only the dual path is used (§1.4), a configuration that makes p_l ≤ N_l is a configuration error, not a valid alternative.
 - **Per-level arguments** go through `_broadcast_per_level`:
   - Length L: `nuggets`, `feature_mults`, `eta_bounds`, `nugget_bounds`.
   - Length L−1: `linear`, `eta_bounds_f`.
@@ -364,7 +414,7 @@ NLML gradients. They are exact; checked against finite differences to about 1e-9
   - Trap 2: with L = 2, a list of two pairs is read per **level**, not per dimension. Per-dimension boxes need a list of L lists of d pairs, as in `currin.py`.
 - **No incremental update.** `fit` re-tunes and re-samples everything, and AL refits from scratch every iteration.
 - **Tuning vs. posterior.** The hyperparameters see the plug-in mean chain, while the posteriors see the sampled trajectories. Don't "fix" one to match the other without intent.
-- **`predict` and the gradient methods must agree.** `epistemic_var_grad` and `latent_draws_grad` reproduce `predict`'s formulas, so edit them together and rerun `active_test.py` (value vs. `predict`, gradient vs. finite differences).
+- **`predict` and the gradient methods must agree.** `epistemic_var_grad`, `latent_draws_grad`, `trajectory_moments_grad` (and `trajectory_moments`, same code) and `mean_var_grad` reproduce `predict`'s formulas, so edit them together and rerun `active_test.py` and `bo_experiments/bo_test.py` (value vs. `predict`, gradient vs. finite differences).
 - **Cost.**
   - `predict` always computes every level, and the non-linear levels cost O(S·n·p·N).
   - The sample CRPS in `experiment.py` builds an (n_test, S, S) array: 1000 × 250² floats is about 500 MB.
