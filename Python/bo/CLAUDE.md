@@ -184,12 +184,12 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
     - Multi-fidelity does not yet beat single fidelity: gp_ei has the best median, and rff_mf_ei beats rff_l1 on one of the two datasets. On credit-g the MF arms still spend about 80% of their decisions at the uninformative epoch 5. On adult they are competitive (rff_mfkg 0.0008 vs bohb 0.0004, dehb 0.0009).
     - BOHB is the strongest model-free arm, then DEHB; both are much stronger than random search and Hyperband.
     - **Projected full P4** (35 datasets × 10 replicates, 7 workers, from these run times): about 23 h on the laptop with all arms, about half of it gp_mfkg; about 11–12 h without gp_mfkg.
-- **P4, replayed BO.**
-  - **Arms:** MF-RFF MF-LogEI (link from P2), MF-RFF MFKG, GP MFKG (replaced GP MF-LogEI after the first pilot), GP LogEI (single fidelity), MF-RFF with L = 1 and LogEI (free in replay), Hyperband (two rung sets), BOHB, DEHB, and random search.
-  - **Budget:** equal for every arm, in full-training equivalents (30, as in stage D).
-  - **Replicates:** 10–20 paired replicates per dataset, sharing the initial design.
+- **P4, replayed BO. Decided after the pilot (4 Dec 2026, approved): all 10 arms, gp_mfkg included, 10 replicates, on the university cluster.**
+  - **Arms:** all ten of the driver: MF-RFF MF-LogEI (`rff_mf_ei`, link from P2), MF-RFF MFKG (`rff_mfkg`), GP MFKG (`gp_mfkg`, replaced GP MF-LogEI after the first pilot), GP LogEI (`gp_ei`, single fidelity), MF-RFF with L = 1 and LogEI (`rff_l1`, free in replay), Hyperband (`hb2`, `hb4`), BOHB, DEHB, and random search. gp_mfkg is kept despite its cost (about half the compute) as the standard MF GP + MFKG reference.
+  - **Budget:** equal for every arm, in full-training equivalents (30, i.e. 1530 epochs, as in stage D).
+  - **Replicates:** 10 paired replicates per dataset (replicates 0–9), sharing the initial design: 35 × 10 × 10 = 3500 jobs. These are the driver's defaults (`--reps 10`, all arms), so `python -m bo_experiments.lcbench_bo --workers K` runs the full P4.
   - **Statistics:** regret per dataset, then paired tests across the 35 datasets. The many datasets give the statistical power that Perdikaris and PD1 lacked.
-  - **Compute:** runs on the CPU, with independent replicates spread over the university cluster if a laptop run is too slow.
+  - **Compute:** CPU only, one core and about 1–2 GB per job. About 23 h on the laptop with 7 workers (from the pilot's run times), so it runs on the university cluster: code from branch `bo-mf-rff`, `Data/lcbench/` copied separately (not in git), jobs split over a job array. The driver writes one JSON per job and skips finished ones, so array tasks can be resubmitted safely.
 - **Gate:** live training (stages A–D, on the university cluster) goes ahead only if MF-RFF MF-LogEI beats GP LogEI at equal cost across datasets.
   - If it ties GP MF-LogEI, the surrogate adds nothing over the MF GP; report that.
   - If it loses, fix the criterion or the fidelity on this data first.
