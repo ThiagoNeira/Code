@@ -134,8 +134,12 @@ def ei_target(model, X, y_star, log=False, student_t=True, mo=None, grad=True):
 # =====================================================================
 # Augmented (multi-fidelity) EI
 # =====================================================================
-def _log_aei_factors(model, mo, level, grad=True):
-    """log(alpha_1 alpha_2) and its gradient (n,), (n, d) (None if not grad), from the draws in `mo`."""
+def _log_aei_factors(model, mo, level, grad=True, alpha1_power=1.0):
+    """
+    log(alpha_1^p alpha_2) and its gradient (n,), (n, d) (None if not grad), from the draws in `mo`,
+    with p = alpha1_power (1: Huang et al.'s augmented EI; 2: alpha_1^2, the share of the target's
+    variance explained by the level, which weighs the correlation more against the cost ratio).
+    """
     T = _target(model)
     Zl = mo['Z'][level]
     Bl = Zl - Zl.mean(axis=1, keepdims=True)
@@ -157,20 +161,29 @@ def _log_aei_factors(model, mo, level, grad=True):
             Bt = Zt - Zt.mean(axis=1, keepdims=True)
             cov = np.mean(Bt * Bl, axis=1)
             var_t = np.mean(Bt ** 2, axis=1)
-            la = la + np.log(np.abs(cov)) - 0.5 * np.log(var_t) - 0.5 * np.log(var_l)
+            p = float(alpha1_power)
+            if p == 1.0:              # the original expression, so the default is bit for bit as before
+                la = la + np.log(np.abs(cov)) - 0.5 * np.log(var_t) - 0.5 * np.log(var_l)
+            else:
+                la = la + p * (np.log(np.abs(cov)) - 0.5 * np.log(var_t) - 0.5 * np.log(var_l))
             if grad:
                 _, dBt = _centered(Zt, mo['dZ'][T])
                 dcov = (np.einsum('nsd,ns->nd', dBt, Bl) + np.einsum('ns,nsd->nd', Bt, dBl)) / S
                 dvar_t = 2.0 * np.einsum('ns,nsd->nd', Bt, dBt) / S
-                dla = (dla + dcov / cov[:, None] - 0.5 * dvar_t / var_t[:, None]
-                       - 0.5 * dvar_l / var_l[:, None])
+                if p == 1.0:
+                    dla = (dla + dcov / cov[:, None] - 0.5 * dvar_t / var_t[:, None]
+                           - 0.5 * dvar_l / var_l[:, None])
+                else:
+                    dla = (dla + p * (dcov / cov[:, None] - 0.5 * dvar_t / var_t[:, None]
+                                      - 0.5 * dvar_l / var_l[:, None]))
     return (la, dla) if grad else (la, None)
 
 
-def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True):
+def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True, alpha1_power=1.0):
     """
-    Augmented EI of an evaluation at `level`: EI_T(x) alpha_1 alpha_2, or its log (log=True, the
-    default). Not divided by the cost.
+    Augmented EI of an evaluation at `level`: EI_T(x) alpha_1^p alpha_2, or its log (log=True, the
+    default). Not divided by the cost. p = alpha1_power: 1 (default) is Huang et al.'s augmented EI,
+    bit for bit as before; 2 uses alpha_1^2 (stage P rerun, bo/CLAUDE.md).
     mo     : precomputed model.trajectory_moments_grad(X, level=T) (or model.trajectory_moments when
              grad=False), shared across levels and criteria.
     grad   : False returns (value, None), the same values without any gradient work.
@@ -182,7 +195,7 @@ def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True)
     if mo is None:
         mo = (model.trajectory_moments_grad if grad else model.trajectory_moments)(X, level=T)
     v, g = ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo, grad=grad)
-    la, dla = _log_aei_factors(model, mo, level, grad=grad)
+    la, dla = _log_aei_factors(model, mo, level, grad=grad, alpha1_power=alpha1_power)
     if not grad:
         if log:
             val = v + la

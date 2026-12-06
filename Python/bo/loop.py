@@ -23,7 +23,8 @@ keeps only the (candidate, level) pairs that add information.
 Criteria (CRITERIA): 'ei' and 'logei' evaluate the target level only (the ablation: low fidelities
 inform the model but are never chosen); 'mf_ei' and 'mf_logei' (augmented EI) choose the level.
 'ei' and 'mf_ei' are optimized on the linear scale (the classic practice), the others on the log
-scale.
+scale. bo_select's alpha1_power (default 1) raises augmented EI's alpha_1 to that power: 2 is the
+adaptive level choice of the stage P rerun (bo/CLAUDE.md); BayesOptMF passes it via select_kw.
 
 Model inputs are unit-cube coordinates (SearchSpace); oracles receive values (space.from_unit).
 """
@@ -48,18 +49,19 @@ FAILURES = (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError)
 # =====================================================================
 # One decision
 # =====================================================================
-def _criterion(model, criterion, level, y_star, student_t):
+def _criterion(model, criterion, level, y_star, student_t, alpha1_power=1.0):
     """(f_and_grad, pool_values(X_pool, mo_pool)) for one level. pool_values needs no gradients:
-    mo_pool may come from trajectory_moments or trajectory_moments_grad (same values)."""
+    mo_pool may come from trajectory_moments or trajectory_moments_grad (same values).
+    alpha1_power applies to the augmented-EI criteria only (acquisition.mf_ei)."""
     if criterion in ('ei', 'logei'):
         log = criterion == 'logei'
         f = lambda X: acq.ei_target(model, X, y_star, log=log, student_t=student_t)
         return f, lambda X, mo: acq.ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo,
                                               grad=False)[0]
     log = criterion == 'mf_logei'
-    f = lambda X: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t)
+    f = lambda X: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t, alpha1_power=alpha1_power)
     return f, lambda X, mo: acq.mf_ei(model, X, level, y_star, log=log, student_t=student_t, mo=mo,
-                                      grad=False)[0]
+                                      grad=False, alpha1_power=alpha1_power)[0]
 
 
 def candidate_mask(seen, mode):
@@ -77,7 +79,7 @@ def candidate_mask(seen, mode):
 
 def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', rng=None,
               n_screen=1024, n_starts=5, min_sep=0.05, maxiter=200, n_local=64, local_sd=0.05,
-              kappa=1.0, student_t=True, candidates=None, cand_mask=None):
+              kappa=1.0, student_t=True, candidates=None, cand_mask=None, alpha1_power=1.0):
     """
     One BO decision on a fitted model.
 
@@ -98,6 +100,8 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
                 screening and L-BFGS-B options are ignored.
     cand_mask : optional (n_c, L) bool, the (candidate, level) pairs that may be chosen (default all;
                 see candidate_mask).
+    alpha1_power : power of alpha_1 in the augmented-EI criteria (acquisition.mf_ei); 1 is the
+                classic criterion, bit for bit as before.
 
     Returns None if no level may be chosen, else a dict: 'level', 'x' (d,), 'crit' (L,) per unit
     cost on the criterion's scale (-inf where not allowed), 'value' (L,) the maximized criterion,
@@ -120,7 +124,7 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
     _, x_rec = acq.incumbent(model, X_T, kappa=0.0)
     if candidates is not None:
         return _select_pool(model, criterion, scale, run, allowed, candidates, cand_mask, y_star,
-                            x_star, x_rec, student_t)
+                            x_star, x_rec, student_t, alpha1_power)
     X_local = np.unique(np.vstack([x_star, x_rec]), axis=0)
     X_pool = build_pool(space, n_screen, rng=rng, X_local=X_local, n_local=n_local, local_sd=local_sd)
     mo_pool = model.trajectory_moments_grad(X_pool, level=T)
@@ -128,7 +132,7 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
     crit, value = np.full(L, -np.inf), np.full(L, np.nan)
     X_best = np.full((L, d), np.nan)
     for l in np.flatnonzero(allowed):
-        f, pool_fn = _criterion(model, criterion, l, y_star, student_t)
+        f, pool_fn = _criterion(model, criterion, l, y_star, student_t, alpha1_power)
         x, v, _ = optimize_acqf(f, X_pool, v_pool=pool_fn(X_pool, mo_pool), scale=scale,
                                 n_starts=n_starts, min_sep=min_sep, maxiter=maxiter, space=space)
         X_best[l], value[l] = x, v
@@ -140,7 +144,7 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
 
 
 def _select_pool(model, criterion, scale, run, allowed, candidates, cand_mask, y_star, x_star, x_rec,
-                 student_t):
+                 student_t, alpha1_power=1.0):
     """Pool-mode body of bo_select: exact argmax of the criterion per unit cost over the candidates."""
     L, T, d = model.L, model.L - 1, model.d
     C = np.asarray(candidates, dtype=float).reshape(-1, d)
@@ -152,7 +156,8 @@ def _select_pool(model, criterion, scale, run, allowed, candidates, cand_mask, y
     for l in np.flatnonzero(allowed):
         if not mask[:, l].any():
             continue
-        v = np.where(mask[:, l], _criterion(model, criterion, l, y_star, student_t)[1](C, mo), -np.inf)
+        v = np.where(mask[:, l], _criterion(model, criterion, l, y_star, student_t, alpha1_power)[1](C, mo),
+                     -np.inf)
         i = int(np.argmax(v))
         index_best[l], X_best[l], value[l] = i, C[i], v[i]
         crit[l] = v[i] - np.log(run[l]) if scale == 'log' else v[i] / run[l]

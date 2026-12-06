@@ -498,6 +498,31 @@ def phase2_acquisition():
         report("G2 MF-log EI at the target = log EI + log alpha_2",
                float(np.max(np.abs(vals[f"MF-log EI, level {T}"][fin] - (vals["log EI"] + la2)[fin]))), 1e-10)
 
+        # ---- G4. alpha_1 power (stage P5): p = 1 is the default; p = 2 adds log alpha_1 (recomputed here)
+        Bt = mo['Z'][T] - mo['Z'][T].mean(axis=1, keepdims=True)
+        for l in range(T):
+            Bl = mo['Z'][l] - mo['Z'][l].mean(axis=1, keepdims=True)
+            la1 = np.log(np.abs(np.mean(Bt * Bl, axis=1))
+                         / np.sqrt(np.mean(Bt ** 2, axis=1) * np.mean(Bl ** 2, axis=1)))
+            v0, g0 = acq.mf_ei(model, X, l, ys)
+            v1, g1 = acq.mf_ei(model, X, l, ys, alpha1_power=1.0)
+            v2, g2 = acq.mf_ei(model, X, l, ys, alpha1_power=2.0)
+            v2n, _ = acq.mf_ei(model, X, l, ys, alpha1_power=2.0, grad=False)
+            p2, _ = acq.mf_ei(model, X, l, ys, log=False, alpha1_power=2.0)
+            report_bool(f"G4 level {l}: alpha1_power=1 = the default, values and gradient bit for bit",
+                        np.array_equal(v0, v1) and np.array_equal(g0, g1))
+            ok = (v1 > acq.LOG_FLOOR) & np.isfinite(la1)
+            report(f"G4 level {l}: power 2 = power 1 + log alpha_1 ({ok.sum()}/{len(ok)} points, absolute)",
+                   float(np.max(np.abs(v2[ok] - (v1 + la1)[ok]))), 1e-10)
+            report_bool(f"G4 level {l}: power 2 with grad=False gives the same values", np.array_equal(v2, v2n))
+            m = p2 > 1e-250
+            report(f"G4 level {l}: power 2, log version = log of the plain one",
+                   float(np.max(np.abs(v2[m] - np.log(p2[m])))) if m.any() else 0.0, 1e-9)
+            fd = fd_grad(lambda Z: acq.mf_ei(model, Z, l, ys, alpha1_power=2.0)[0], X, H_FD_ACQ)
+            keep = v2 >= v2.max() - LOG_WINDOW
+            report(f"G1 MF-log EI, level {l}, alpha1_power=2: gradient vs FD ({keep.sum()}/{len(v2)} points)",
+                   rel_err(g2[keep], fd[keep]), TOL_GRAD)
+
     # ---- G3. Student-t mixture EI vs EI from the draws
     print("\nG3 (perdikaris, non-linear, S=2000)")
     d, oracles, N_list, settings = PROBLEMS["perdikaris, non-linear"]
@@ -1133,6 +1158,9 @@ def phase8():
           Q2); the GP's exact pool KG against Monte Carlo over BoTorch's fantasized models.
       Q6. BOHB and DEHB on rungs {2, 6, 17, 51}: bracket schedule, spent = sum of rung epochs <= budget,
           no pair below an observed rung (skips DEHB without the package).
+      Q7. L = 3 (stage P5): prefix records and restart cost with epochs {5, 17, 51}; lcbench_bo's L = 3
+          design (the L = 2 design's full curves, disjoint levels); an MF-RFF loop with alpha_1^2
+          (accounting as Q2).
     """
     from harness.replay import Curves, run_rff, run_gp, random_search, hyperband, _init_cost, _prefix_observe
     print("Phase 8: replay harness on synthetic learning curves")
@@ -1164,8 +1192,9 @@ def phase8():
                 told == [(i, 0, val[i, 5], 5.0), (i, 1, val[i, 51], 51.0), (8, 0, val[8, 5], 0.0),
                          (8, 1, val[8, 51], 51.0)])
 
-    def accounting(name, info, init, recs, budget):
-        seen = np.zeros((n, 2), dtype=bool)
+    def accounting(name, info, init, recs, budget, C=C):
+        nl = len(C.costs)
+        seen = np.zeros((n, nl), dtype=bool)
         for l, idx in init.items():
             for j in idx:
                 seen[j, :l + 1] = True
@@ -1175,7 +1204,7 @@ def phase8():
             promos += int(seen[j].any())
             seen[j, :l + 1] = True
         expect = _init_cost(C, init) + sum(C.costs[l] for _, l in info['chosen'])
-        report_bool(f"{name}: {len(info['chosen'])} decisions, levels {np.bincount(info['levels'], minlength=2).tolist()}, "
+        report_bool(f"{name}: {len(info['chosen'])} decisions, levels {np.bincount(info['levels'], minlength=nl).tolist()}, "
                     f"promotions {promos}; "
                     f"spent {info['spent']:g} = initial + sum of cost[level] ({expect:g}) <= {budget:g}; "
                     f"no repeated or lower pair; {info['n_fallback']} fallback(s)",
@@ -1189,6 +1218,35 @@ def phase8():
                               **{**BAYES_BO, 'n_samples': 100, 'n_restarts': 2})
     recs, info = run_rff(C, init, budget, mk, dict(kind='log', cap=1.0), seed=0)
     accounting("Q2 MF-RFF MF-LogEI", info, init, recs, budget)
+
+    # ---- Q7. L = 3 (stage P5): epochs {5, 17, 51}, prefix records, restart costs, alpha_1^2 arm
+    C3 = Curves(U, val, test, [5, 17, 51])
+    seen3, told3 = np.zeros((n, 3), dtype=bool), []
+
+    def tell3(j, k, y, cost):
+        told3.append((j, k, y, cost))
+        seen3[j, k] = True
+    _prefix_observe(i, 1, seen3, C3, tell3)                      # epoch 17: levels 0, 1 at cost 17 once
+    _prefix_observe(i, 2, seen3, C3, tell3)                      # promotion 17 -> 51: restarts, charged 51
+    report_bool(f"Q7 L = 3 prefix observations: an epoch-17 run records levels 0, 1 at cost 17; its promotion "
+                f"records level 2 only at cost 51 ({[(j, k, float(c)) for j, k, _, c in told3]})",
+                told3 == [(i, 0, val[i, 5], 0.0), (i, 1, val[i, 17], 17.0), (i, 2, val[i, 51], 51.0)])
+    from bo_experiments.lcbench_bo import design, N_FULL, N_MID3, N_LOW3, N_LOW, N_SF
+    d2, sf2 = design(3, 1, 2000)
+    d3, sf3 = design(3, 1, 2000, L=3)
+    all3 = np.concatenate([d3[2], d3[1], d3[0]])
+    report_bool(f"Q7 L = 3 design: the L = 2 design's {N_FULL} full curves, then {N_MID3} at epoch 17 and "
+                f"{N_LOW3} at epoch 5, disjoint; cost {_init_cost(C3, d3):g} vs L = 2 {_init_cost(C, d2):g}",
+                np.array_equal(d3[2], d2[1]) and np.array_equal(sf3, sf2) and len(d3[1]) == N_MID3
+                and len(d3[0]) == N_LOW3 and len(np.unique(all3)) == len(all3)
+                and len(d2[0]) == N_LOW and len(sf2) == N_SF)
+    init3 = {2: perm[:3], 1: perm[3:7], 0: perm[7:15]}
+    budget3 = _init_cost(C3, init3) + 2 * 51 + 2 * 17 + 4 * 5
+    mk3 = lambda: MF_RFF_bayes(d, linear=True, seed=0, n_jobs=1, m_min=50, bandwidth_prior='gamma',
+                               **{**BAYES_BO, 'n_samples': 100, 'n_restarts': 2})
+    recs, info = run_rff(C3, init3, budget3, mk3, dict(kind='log', cap=1.0), seed=0,
+                         select_kw={'alpha1_power': 2.0})
+    accounting("Q7 MF-RFF MF-LogEI, L = 3, alpha_1^2", info, init3, recs, budget3, C=C3)
 
     recs, info = random_search(C, perm[:4], 10 * 51, np.random.default_rng(1))
     reg = [r['regret'] for r in recs]

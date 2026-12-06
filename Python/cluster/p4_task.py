@@ -1,6 +1,7 @@
 # p4_task.py
 """
-One Slurm array task of stage P4 (bo/CLAUDE.md): all arms of one (dataset, replicate) pair.
+One Slurm array task of stage P4 (bo/CLAUDE.md): all arms of one (dataset, replicate) pair. The same
+runner serves the P5 rerun: `--arms rff_ad2` (cluster/p5.sbatch).
 
 Task t (0..349) runs dataset t // 10 (in lc.names() order, as the driver indexes them) and replicate
 t % 10, calling bo_experiments.lcbench_bo.run_job for every arm. Results go to the driver's default
@@ -28,14 +29,17 @@ from paths import DATA
 from bo_experiments.lcbench_bo import run_job, ARMS
 
 REPS = 10
-ORDER = ('random', 'hb2', 'hb4', 'bohb', 'dehb', 'rff_l1', 'gp_ei', 'rff_mfkg', 'rff_mf_ei', 'gp_mfkg')
+P4_ARMS = ('random', 'hb2', 'hb4', 'bohb', 'dehb', 'rff_l1', 'gp_ei', 'rff_mfkg', 'rff_mf_ei', 'gp_mfkg')
+P5_ARMS = ('rff_ad2',)                            # the stage P rerun (cluster/p5.sbatch passes --arms)
+ORDER = P4_ARMS + P5_ARMS + ('rff_mf3', 'rff_ad3')  # the L = 3 arms: in the code, not in P5
 assert sorted(ORDER) == sorted(ARMS)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--task', type=int, default=None, help="default: $SLURM_ARRAY_TASK_ID")
-    ap.add_argument('--arms', nargs='+', default=list(ORDER), choices=list(ARMS))
+    ap.add_argument('--arms', nargs='+', default=list(P4_ARMS), choices=list(ARMS),
+                    help="default: the 10 P4 arms; P5: --arms rff_ad2")
     ap.add_argument('--out', default='main')
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()

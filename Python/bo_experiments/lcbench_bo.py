@@ -23,6 +23,13 @@ Arms (ARMS):
   hb4       Hyperband with rungs {2, 6, 17, 51}
   bohb      BOHB (reimplementation of hpbandster's KDE config generator), rungs {2, 6, 17, 51}
   dehb      DEHB (the `dehb` package), rungs {2, 6, 17, 51}
+Stage P rerun after P4 (P5, bo/CLAUDE.md): MF-RFF arms as rff_mf_ei with the levels and the power of
+alpha_1 in MF-LogEI per arm (ARM_RFF):
+  rff_ad2   L = 2, epochs {5, 51}, alpha_1^2 (the adaptive level choice; P5's only arm, primary)
+  rff_ad3   L = 3, epochs {5, 17, 51}, alpha_1^2 } not in P5: in the dev run they almost never train
+  rff_mf3   L = 3, epochs {5, 17, 51}, alpha_1   } fully (epoch 17 wins on cost); kept for later work
+  The L = 3 initial design is P2's equal-cost one: the same 8 full curves, 6 at epoch 17, 12 at
+  epoch 5 (570 epochs).
 The first pilot (Data/lcbench/bo/pilot_v1) names rff_mf_ei 'rff_mf' in its files. It also had gp_mf,
 the MF GP with augmented EI (MF-LogEI): it spent the whole budget after the initial design at epoch 5, so it was replaced by gp_mfkg.
 
@@ -32,7 +39,9 @@ recommendation (best predicted final error over all configurations, as MFKG assu
 'regret_pool', a diagnostic. The summary prints the regret at half the budget and at the budget (median over datasets of the mean over replicates), per dataset group, and paired
 two-sided Wilcoxon tests across datasets. For all datasets together it also prints the stage P gate:
 rff_mf_ei and rff_mfkg vs gp_ei at the budget, one-sided Wilcoxon (lower regret), Holm-corrected over
-the two tests, alpha 0.05; the gate passes if either arm passes.
+the two tests, alpha 0.05; the gate passes if either arm passes. Once rff_ad2 results exist it also
+prints the P5 gate (GATE5_ARMS vs gp_ei, one test), over all datasets and, as a sensitivity check,
+without the development datasets (DEV_DATASETS).
 
     python -m bo_experiments.lcbench_bo [--reps 10] [--workers 8] [--arms ...] [--datasets ...]
                                        [--out NAME] [--pilot] [--summary]
@@ -52,22 +61,39 @@ from harness import lcbench as lc
 from paths import DATA
 
 EPOCHS = [5, 51]
+EPOCHS3 = [5, 17, 51]
 BUDGET = 30 * lc.FINAL                         # 1530 epochs
 N_FULL, N_LOW, N_SF = 8, 32, 11
+N_MID3, N_LOW3 = 6, 12                         # L = 3 design: 8 full + 6 at epoch 17 + 12 at epoch 5
 TRANSFORM = dict(kind='log', cap=1.0)
-ARMS = ('rff_mf_ei', 'rff_mfkg', 'rff_l1', 'gp_mfkg', 'gp_ei', 'random', 'hb2', 'hb4', 'bohb', 'dehb')
-MF_ARMS = ('rff_mf_ei', 'rff_mfkg', 'gp_mfkg')               # arms that choose the level
+ARMS = ('rff_mf_ei', 'rff_mfkg', 'rff_l1', 'gp_mfkg', 'gp_ei', 'random', 'hb2', 'hb4', 'bohb', 'dehb',
+        'rff_ad3', 'rff_mf3', 'rff_ad2')
+ARM_RFF = {'rff_mf_ei': (EPOCHS, 1.0), 'rff_ad3': (EPOCHS3, 2.0), 'rff_mf3': (EPOCHS3, 1.0),
+           'rff_ad2': (EPOCHS, 2.0)}                         # MF-RFF MF-LogEI arms: (levels, alpha_1 power)
+MF_ARMS = ('rff_mf_ei', 'rff_mfkg', 'gp_mfkg', 'rff_ad3', 'rff_mf3', 'rff_ad2')   # arms that choose the level
+DEV_DATASETS = ('adult', 'MiniBooNE', 'credit-g', 'jasmine')  # looked at closely before P5 (Phase 0, alpha_1^2 check)
 HB_RUNGS = {'hb2': [5, 51], 'hb4': [2, 6, 17, 51], 'bohb': [2, 6, 17, 51], 'dehb': [2, 6, 17, 51]}
 PAIRS = [('rff_mf_ei', 'gp_ei'), ('rff_mfkg', 'gp_ei'), ('rff_mfkg', 'gp_mfkg'), ('rff_mfkg', 'rff_mf_ei'),
          ('gp_mfkg', 'gp_ei'), ('rff_mf_ei', 'rff_l1'), ('rff_l1', 'gp_ei'), ('rff_mf_ei', 'random'),
          ('rff_mf_ei', 'hb4'), ('rff_mf_ei', 'bohb'), ('rff_mf_ei', 'dehb'), ('rff_mfkg', 'bohb'), ('rff_mfkg', 'dehb'),
-         ('gp_ei', 'bohb'), ('gp_ei', 'dehb')]
+         ('gp_ei', 'bohb'), ('gp_ei', 'dehb'),
+         ('rff_ad3', 'gp_ei'), ('rff_ad3', 'rff_mf_ei'), ('rff_ad3', 'rff_mf3'), ('rff_ad3', 'rff_ad2'),
+         ('rff_ad3', 'rff_l1'), ('rff_mf3', 'rff_mf_ei'), ('rff_ad2', 'rff_mf_ei'), ('rff_ad3', 'bohb'),
+         ('rff_ad2', 'gp_ei'), ('rff_ad2', 'rff_l1'), ('rff_ad2', 'rff_mfkg'), ('rff_ad2', 'bohb')]
 GATE_ARMS, GATE_REF, GATE_ALPHA = ('rff_mf_ei', 'rff_mfkg'), 'gp_ei', 0.05   # stage P gate (bo/CLAUDE.md)
+GATE5_ARMS = ('rff_ad2',)                      # P5 gate (bo/CLAUDE.md): one primary arm vs gp_ei, no correction
 
 
-def design(ds_idx, rep, n):
-    """The shared initial design of a replicate: (MF init {level: indices}, target-only indices)."""
+def design(ds_idx, rep, n, L=2):
+    """
+    The shared initial design of a replicate: (MF init {level: indices}, target-only indices). L = 2:
+    8 full + 32 at epoch 5; L = 3: the same 8 full + 6 at epoch 17 + 12 at epoch 5 (P2's equal-cost
+    design). The L = 2 design is unchanged from P4.
+    """
     perm = np.random.default_rng([ds_idx, rep]).permutation(n)
+    if L == 3:
+        return ({2: perm[:N_FULL], 1: perm[N_FULL:N_FULL + N_MID3],
+                 0: perm[N_FULL + N_MID3:N_FULL + N_MID3 + N_LOW3]}, perm[:N_SF])
     return {1: perm[:N_FULL], 0: perm[N_FULL:N_FULL + N_LOW]}, perm[:N_SF]
 
 
@@ -91,9 +117,13 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
     settings = dict(BAYES_BO, **({'n_samples': n_samples} if n_samples else {}))
     t0 = time.perf_counter()
     with threadpool_limits(limits=1, user_api='blas'):
-        if arm == 'rff_mf_ei':
+        if arm in ARM_RFF:
+            epochs, power = ARM_RFF[arm]
+            Ca = C if epochs == EPOCHS else Curves(C.U, C.val, C.test, epochs)
+            init = init_mf if epochs == EPOCHS else design(ds_idx, rep, C.n, L=len(epochs))[0]
             mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
-            recs, info = run_rff(C, init_mf, BUDGET, mk, TRANSFORM, seed=seed)
+            recs, info = run_rff(Ca, init, BUDGET, mk, TRANSFORM, seed=seed,
+                                 select_kw=None if power == 1.0 else {'alpha1_power': power})
         elif arm == 'rff_mfkg':
             mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
             recs, info = run_rff_mfkg(C, init_mf, BUDGET, mk, TRANSFORM, seed=seed)
@@ -176,9 +206,14 @@ def summarize(results, groups):
             rb = np.nanmedian([M[('budget', a, n)][0] for n in rows])
             tb = np.nanmedian([M[('budget', a, n)][1] for n in rows])
             tm = np.median([np.mean([r['time'] for r in tab[(a, n)]]) for n in rows])
-            lv = [l for n in rows for r in tab[(a, n)] for l in r['levels']]
-            share = f"{np.mean(np.array(lv) == 0):.2f}" if lv and a in MF_ARMS else '-'
+            lv = np.array([l for n in rows for r in tab[(a, n)] for l in r['levels']])
+            share = f"{np.mean(lv < n_levels(a) - 1):.2f}" if len(lv) and a in MF_ARMS else '-'
             print(f"  {a:10s} {rh:12.4f} {rb:10.4f} {tb:8.4f} {rp} {tm:8.1f} {share:>14s}")
+        for a in arms:                                   # L = 3 arms: the share of decisions at each lower level
+            lv = np.array([l for n in members if (a, n) in tab for r in tab[(a, n)] for l in r['levels']])
+            if a in MF_ARMS and n_levels(a) > 2 and len(lv):
+                ep = ARM_RFF[a][0]
+                print(f"  {a}: decisions at epoch " + ", ".join(f"{ep[l]} {np.mean(lv == l):.2f}" for l in range(len(ep))))
         print("  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the")
         print("   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)")
         print(f"  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p")
@@ -196,6 +231,11 @@ def summarize(results, groups):
             print(f"    {a + ' vs ' + b:18s} " + "   ".join(cells))
         if gname == 'all':
             print_gate(M, tab, members)
+            if any(a in arms for a in GATE5_ARMS):
+                print_gate(M, tab, members, primary=GATE5_ARMS, title='P5 gate')
+                dev_out = [n for n in members if n not in DEV_DATASETS]
+                print_gate(M, tab, dev_out, primary=GATE5_ARMS,
+                           title=f'P5 gate without the {len(members) - len(dev_out)} development datasets (sensitivity)')
 
 
 def holm(p):
@@ -231,12 +271,19 @@ def gate_tests(M, tab, members, primary=GATE_ARMS, ref=GATE_REF, cut='budget'):
     return {a: tuple(v) for a, v in out.items()}
 
 
-def print_gate(M, tab, members, alpha=GATE_ALPHA):
-    res = gate_tests(M, tab, members)
+def n_levels(arm):
+    """Number of fidelity levels of an arm (2 for the MF arms of P4, 3 for the L = 3 arms of P5)."""
+    return len(ARM_RFF[arm][0]) if arm in ARM_RFF else 2
+
+
+def print_gate(M, tab, members, alpha=GATE_ALPHA, primary=GATE_ARMS, ref=GATE_REF, title='stage P gate'):
+    primary = tuple(a for a in primary if any((a, n) in tab for n in members))
+    res = gate_tests(M, tab, members, primary=primary, ref=ref) if primary else {}
     if not res:
         return
-    print(f"  stage P gate: {' / '.join(res)} vs {GATE_REF}, regret at the budget; one-sided Wilcoxon "
-          f"(H1: lower regret), Holm over {len(res)} tests, alpha {alpha}")
+    holm_txt = f"Holm over {len(res)} tests" if len(res) > 1 else "one test, no correction"
+    print(f"  {title}: {' / '.join(res)} vs {ref}, regret at the budget; one-sided Wilcoxon "
+          f"(H1: lower regret), {holm_txt}, alpha {alpha}")
     for a, (w, n, p, q) in res.items():
         verdict = 'PASS' if np.isfinite(q) and q < alpha else ('n/a' if not np.isfinite(q) else 'fail')
         print(f"    {a:10s} better on {w:2d}/{n:2d}   p one-sided={p:6.4f}   p Holm={q:6.4f}   {verdict}")
@@ -277,8 +324,9 @@ def main():
     if a.datasets:
         names = a.datasets
     # slow arms first, so the pool stays busy at the end
-    order = {arm: i for i, arm in enumerate(('rff_mf_ei', 'rff_mfkg', 'gp_mfkg', 'gp_ei', 'rff_l1', 'dehb', 'bohb',
-                                               'random', 'hb2', 'hb4'))}
+    order = {arm: i for i, arm in enumerate(('rff_ad3', 'rff_mf3', 'rff_ad2', 'rff_mf_ei', 'rff_mfkg', 'gp_mfkg',
+                                               'gp_ei', 'rff_l1', 'dehb', 'bohb', 'random', 'hb2', 'hb4'))}
+    assert sorted(order) == sorted(ARMS)
     jobs = sorted([(n, idx[n], rep, arm, str(out_dir), a.n_samples)
                    for n in names for rep in range(a.reps) for arm in a.arms], key=lambda j: order[j[3]])
     todo = [j for j in jobs if not (out_dir / f"{j[0]}_r{j[2]}_{j[3]}.json").exists()]
