@@ -24,22 +24,18 @@ non-linear model with the m_min floor active, and a 3-level model with mixed lin
      bandwidth bound) under the prior.
 
 Phase 2a (acquisition math, no model; bo/acq_math.py):
-  M1. log_h and dlog_h = Phi/h against mpmath at 80 digits, from z = 3 to -1e9
-      (against the direct formula on [-25, 5] if mpmath is missing), and dlog_h vs FD of log_h.
-  M2. Gaussian and Student-t EI against 4e6 Monte Carlo draws; Student-t -> Gaussian as nu grows;
-      log Student-t EI against mpmath (nu = 3, 8, 30; z down to -1e6); log EI = log(EI) for both;
-      partials vs FD.
-  M3. mixture EI and log EI (Gaussian and Student-t components): log EI = log(mixture EI),
-      partials vs FD.
+  M1. Student-t EI against 4e6 Monte Carlo draws, and its normal limit as nu grows; log h_nu
+      against mpmath (nu = 3, 8, 30; z down to -1e6); log EI = log(EI); partials vs FD.
+  M2. mixture EI and log EI (Student-t components): log EI = log(mixture EI), partials vs FD.
 Phase 2b (acquisition functions on fitted models; bo/acquisition.py), same designs as phase 1:
-  G1. gradients of EI and log EI (Student-t and Gaussian components), MF-EI and MF-log EI at every
-      level vs central differences of the functions themselves. Log criteria are checked within
-      25 nats of their best value over the check points (finite differences of a steep log surface
-      far below its maximum are not informative).
+  G1. gradients of EI, log EI, MF-EI and MF-log EI at every level vs central differences of the
+      functions themselves. Log criteria are checked within 25 nats of their best value over the
+      check points (finite differences of a steep log surface far below its maximum are not
+      informative).
   G2. value relations: EI >= 0; log versions = log of the plain ones; MF-EI <= EI at every
       level, and MF-EI at the target = EI * alpha_2.
   G3. Student-t mixture EI against the EI estimated from the coupled draws (one exact draw per
-      component), S = 2000; how far the Gaussian components are from it.
+      component), S = 2000.
 Phase 2c (bo/transforms.py):
   T1. round trip, monotonicity, divergence cap and mask, cap fallback, pooled fit, log rejects y <= 0.
 Phase 3f (pool mode, stage P3): P1 candidate_mask; P2 bo_select over a candidate set = brute-force
@@ -340,50 +336,21 @@ def max_rel(a, b):
 
 def phase2_math():
     print("Phase 2a: acquisition math (bo/acq_math.py)")
-    # ---- M1. log_h and its gradient ratio
-    zs = np.array([3.0, -0.5, -1.0, -1.0001, -5, -20, -50, -99.999, -100.001, -1e3, -1e5, -1e7,
-                   -6e7, -7e7, -1e9])
-    try:
-        import mpmath
-        mpmath.mp.dps = 80
-        refs = []
-        for z in zs:
-            zz = mpmath.mpf(z)
-            hh = mpmath.npdf(zz) + zz * mpmath.ncdf(zz)
-            refs.append([float(mpmath.log(hh)), float(mpmath.ncdf(zz) / hh)])
-        refs = np.array(refs)
-        for k, (lab, fn) in enumerate((("log_h", am.log_h), ("dlog_h = Phi/h", am.dlog_h))):
-            report(f"M1 {lab} vs mpmath, z from 3 to -1e9 (relative)", max_rel(fn(zs), refs[:, k]), 1e-11)
-    except ImportError:
-        z = np.linspace(-25, 5, 601)
-        report("M1 log_h vs the direct formula on [-25, 5] (mpmath missing)",
-               float(np.max(np.abs(am.log_h(z) - np.log(am.norm_pdf(z) + z * ndtr(z))))), 1e-9)
-    z = np.concatenate([np.linspace(-3, 3, 61), -np.logspace(0.5, 4, 150)])
-    hz = 1e-6 * np.maximum(1.0, np.abs(z))
-    fd = (am.log_h(z + hz) - am.log_h(z - hz)) / (2 * hz)
-    report("M1 dlog_h vs FD of log_h, z in [-1e4, 3]", max_rel(am.dlog_h(z), fd), 1e-6)
-
-    # ---- M2. one component
+    # ---- M1. one component
     rng = np.random.default_rng(0)
     n_mc = 4_000_000
     mu, sd, ys, nu = 0.3, 0.7, 0.1, 5.0
-    imp = np.maximum(ys - (mu + sd * rng.standard_normal(n_mc)), 0.0)
-    e = am.ei_gauss(mu, sd, ys)[0]
-    report("M2 Gaussian EI vs Monte Carlo (4e6 draws, in standard errors)",
-           abs(e - imp.mean()) / (imp.std() / np.sqrt(n_mc)), 4.0)
     imp = np.maximum(ys - (mu + sd * rng.standard_t(nu, n_mc)), 0.0)
     e = am.ei_student_t(mu, sd, nu, ys)[0]
-    report("M2 Student-t EI (nu=5) vs Monte Carlo (in standard errors)",
+    report("M1 Student-t EI (nu=5) vs Monte Carlo (4e6 draws, in standard errors)",
            abs(e - imp.mean()) / (imp.std() / np.sqrt(n_mc)), 4.0)
-    big_nu = 1e8
-    report("M2 Student-t EI -> Gaussian EI (nu=1e8, same variance)",
-           max_rel(am.ei_student_t(mu, sd * np.sqrt((big_nu - 2) / big_nu), big_nu, ys)[0],
-                   am.ei_gauss(mu, sd, ys)[0]), 1e-6)
+    big_nu, z0 = 1e8, (ys - mu) / sd
+    ei_normal = sd * (z0 * ndtr(z0) + np.exp(-0.5 * z0 ** 2) / np.sqrt(2 * np.pi))
+    report("M1 Student-t EI -> normal EI (nu=1e8, same variance)",
+           max_rel(am.ei_student_t(mu, sd * np.sqrt((big_nu - 2) / big_nu), big_nu, ys)[0], ei_normal), 1e-6)
     zg = np.linspace(-30, 5, 71)
     mus = ys - zg * sd
-    report("M2 log EI = log(EI), z in [-30, 5] (absolute, log scale)",
-           float(np.max(np.abs(am.log_ei_gauss(mus, sd, ys)[0] - np.log(am.ei_gauss(mus, sd, ys)[0])))), 1e-9)
-    report("M2 log Student-t EI = log(Student-t EI), z in [-30, 5] (absolute, log scale)",
+    report("M1 log Student-t EI = log(Student-t EI), z in [-30, 5] (absolute, log scale)",
            float(np.max(np.abs(am.log_ei_student_t(mus, sd, nu, ys)[0]
                                - np.log(am.ei_student_t(mus, sd, nu, ys)[0])))), 1e-9)
     try:
@@ -399,33 +366,27 @@ def phase2_math():
                        * (1 + zz ** 2 / nn) ** (-(nn + 1) / 2))
                 ref = float(mpmath.log(zz * cdf + (nn + zz ** 2) / (nn - 1) * pdf))
                 errs.append(abs(float(am.log_h_t(z, nu_)) - ref) / abs(ref))
-        report("M2 log Student-t h vs mpmath (nu = 3, 8, 30; z from 2 to -1e6; relative)", max(errs), 1e-10)
+        report("M1 log Student-t h vs mpmath (nu = 3, 8, 30; z from 2 to -1e6; relative)", max(errs), 1e-10)
     except ImportError:
-        print("    skip  M2 log Student-t h vs mpmath (mpmath missing)")
+        print("    skip  M1 log Student-t h vs mpmath (mpmath missing)")
     mu_v = ys - np.array([-30.0, -5.0, 0.0, 2.0]) * sd
     sd_v = np.full(4, sd)
-    for lab, f in (("Gaussian EI", lambda m, s: am.ei_gauss(m, s, ys)),
-                   ("log EI", lambda m, s: am.log_ei_gauss(m, s, ys)),
-                   ("Student-t EI", lambda m, s: am.ei_student_t(m, s, nu, ys)),
+    for lab, f in (("Student-t EI", lambda m, s: am.ei_student_t(m, s, nu, ys)),
                    ("log Student-t EI", lambda m, s: am.log_ei_student_t(m, s, nu, ys))):
         _, dm, ds = f(mu_v, sd_v)
         err = max(max_rel(dm, fd_partials(f, (mu_v, sd_v), 0, 1e-6)),
                   max_rel(ds, fd_partials(f, (mu_v, sd_v), 1, 1e-6)))
-        report(f"M2 {lab}: partials vs FD (z = -30, -5, 0, 2)", err, 1e-6)
+        report(f"M1 {lab}: partials vs FD (z = -30, -5, 0, 2)", err, 1e-6)
 
-    # ---- M3. mixtures
+    # ---- M2. mixtures of Student-t components
     mu_m = rng.normal(0.0, 1.0, (4, 30))
     sd_m = rng.uniform(0.2, 1.0, (4, 30))
-    y_m = -0.5
-    err = 0.0
-    for nu_ in (None, 7.0):
-        v = am.mixture_ei(mu_m, sd_m, y_m, nu=nu_)[0]
-        err = max(err, float(np.max(np.abs(am.mixture_log_ei(mu_m, sd_m, y_m, nu=nu_)[0] - np.log(v)))))
-    report("M3 mixture log EI = log(mixture EI), Gaussian and Student-t (absolute, log scale)", err, 1e-12)
-    for lab, f in (("mixture EI", lambda m, s: am.mixture_ei(m, s, y_m)),
-                   ("mixture EI, Student-t (nu=7)", lambda m, s: am.mixture_ei(m, s, y_m, nu=7.0)),
-                   ("mixture log EI", lambda m, s: am.mixture_log_ei(m, s, y_m)),
-                   ("mixture log EI, Student-t (nu=7)", lambda m, s: am.mixture_log_ei(m, s, y_m, nu=7.0))):
+    y_m, nu_m = -0.5, 7.0
+    v = am.mixture_ei(mu_m, sd_m, y_m, nu_m)[0]
+    report("M2 mixture log EI = log(mixture EI), nu=7 (absolute, log scale)",
+           float(np.max(np.abs(am.mixture_log_ei(mu_m, sd_m, y_m, nu_m)[0] - np.log(v)))), 1e-12)
+    for lab, f in (("mixture EI (nu=7)", lambda m, s: am.mixture_ei(m, s, y_m, nu_m)),
+                   ("mixture log EI (nu=7)", lambda m, s: am.mixture_log_ei(m, s, y_m, nu_m))):
         _, dm, ds = f(mu_m, sd_m)
         an, fd = [], []
         for i, s in ((0, 0), (1, 5), (3, 29)):
@@ -435,7 +396,7 @@ def phase2_math():
                 dn = [mu_m - E * (k == 0), sd_m - E * (k == 1)]
                 an.append(partial[i, s])
                 fd.append((f(*up)[0][i] - f(*dn)[0][i]) / 2e-6)
-        report(f"M3 {lab}: partials vs FD (relative to the largest)", rel_err(an, fd), 1e-6)
+        report(f"M2 {lab}: partials vs FD (relative to the largest)", rel_err(an, fd), 1e-6)
 
 
 # =====================================================================
@@ -456,9 +417,7 @@ def phase2_acquisition():
         ys, _ = acq.incumbent(model, X_list[T])
         print(f"\n{name}: y* = {ys:.4g}")
         crits = [("EI", lambda Z: acq.ei_target(model, Z, ys)),
-                 ("EI, Gaussian components", lambda Z: acq.ei_target(model, Z, ys, student_t=False)),
-                 ("log EI", lambda Z: acq.ei_target(model, Z, ys, log=True)),
-                 ("log EI, Gaussian components", lambda Z: acq.ei_target(model, Z, ys, log=True, student_t=False))]
+                 ("log EI", lambda Z: acq.ei_target(model, Z, ys, log=True))]
         for l in range(model.L):
             crits += [(f"MF-EI, level {l}", lambda Z, l=l: acq.mf_ei(model, Z, l, ys, log=False)),
                       (f"MF-log EI, level {l}", lambda Z, l=l: acq.mf_ei(model, Z, l, ys, log=True))]
@@ -527,17 +486,13 @@ def phase2_acquisition():
     T = big.L - 1
     ys, _ = acq.incumbent(big, X_list[T])
     mo = big.trajectory_moments_grad(X, level=T)
-    ei_t = acq.ei_target(big, X, ys, student_t=True, mo=mo)[0]
-    ei_g = acq.ei_target(big, X, ys, student_t=False, mo=mo)[0]
+    ei_t = acq.ei_target(big, X, ys, mo=mo)[0]
     imp = np.maximum(ys - (mo['Z'][T] + mo['y_mean']), 0.0)
     S = imp.shape[1]
     est, se = imp.mean(axis=1), imp.std(axis=1, ddof=1) / np.sqrt(S)
     m = se > 0
     report("G3 Student-t mixture EI vs the draws' EI (max over points, in standard errors)",
            float(np.max(np.abs(ei_t[m] - est[m]) / se[m])), 4.0)
-    rel = np.abs(ei_g - ei_t)[m] / ei_t[m]
-    print(f"    info: Gaussian vs Student-t components, nu = {mo['nu']:.0f}: relative EI difference "
-          f"median {np.median(rel):.3f}, max {rel.max():.3f}")
 
 
 # =====================================================================

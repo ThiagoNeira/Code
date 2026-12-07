@@ -10,9 +10,7 @@ nu = N_T + 2a dof, location mu_s(x) and variance c_s H_s(x), so the predictive o
 equal-weight mixture over the S trajectories (one closed-form component when L = 1).
 
   ei_target  EI (or log EI) of f_T(x) over an incumbent y*: the mixture average of S closed-form
-             EIs. Components are Student-t by default (the model's exact predictive; at small
-             N_T the Gaussian approximation misses much of the tail), or Gaussian with
-             sd_s = sqrt(c_s H_s).
+             Student-t EIs (the model's exact predictive).
   mf_ei      Augmented EI (Huang, Allen, Notz and Miller 2006) for an evaluation at level l:
                  EI_T(x) * alpha_1 * alpha_2,
                  alpha_1 = |Corr(f_T(x), f_l(x))|          (1 at l = T)
@@ -103,11 +101,10 @@ def incumbent(model, X_T, kappa=1.0):
 # =====================================================================
 # EI and log EI of the target level
 # =====================================================================
-def ei_target(model, X, y_star, log=False, student_t=True, mo=None, grad=True):
+def ei_target(model, X, y_star, log=False, mo=None, grad=True):
     """
-    EI(x) = E[(y* - f_T(x))^+] under the mixture predictive, or log EI (log=True).
-    student_t=True (default): the exact Student-t components (nu = N_T + 2a dof, variance c_s H_s);
-    False: Gaussian components with the same variance.
+    EI(x) = E[(y* - f_T(x))^+] under the mixture predictive, or log EI (log=True). The components
+    are the exact Student-t predictives (nu = N_T + 2a dof, variance c_s H_s).
     mo: precomputed model.trajectory_moments_grad(X, level=T) (or model.trajectory_moments when
         grad=False), to share it with other criteria.
     grad: False returns (value, None), the same values without any gradient work.
@@ -117,7 +114,7 @@ def ei_target(model, X, y_star, log=False, student_t=True, mo=None, grad=True):
         moments = model.trajectory_moments_grad if grad else model.trajectory_moments
         mo = moments(X, level=_target(model))
     ys = y_star - mo['y_mean']
-    nu = mo['nu'] if student_t else None
+    nu = mo['nu']
     if not grad:
         sd = np.sqrt(np.maximum(mo['c'][None, :] * mo['H'], SD_FLOOR ** 2))
         val = (mixture_log_ei if log else mixture_ei)(mo['mu'], sd, ys, nu=nu)[0]
@@ -179,7 +176,7 @@ def _log_aei_factors(model, mo, level, grad=True, alpha1_power=1.0):
     return (la, dla) if grad else (la, None)
 
 
-def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True, alpha1_power=1.0):
+def mf_ei(model, X, level, y_star, log=True, mo=None, grad=True, alpha1_power=1.0):
     """
     Augmented EI of an evaluation at `level`: EI_T(x) alpha_1^p alpha_2, or its log (log=True, the
     default). Not divided by the cost. p = alpha1_power: 1 (default) is Huang et al.'s augmented EI,
@@ -194,7 +191,7 @@ def mf_ei(model, X, level, y_star, log=True, student_t=True, mo=None, grad=True,
         raise ValueError(f"level must be in 0..{T}; got {level}.")
     if mo is None:
         mo = (model.trajectory_moments_grad if grad else model.trajectory_moments)(X, level=T)
-    v, g = ei_target(model, X, y_star, log=log, student_t=student_t, mo=mo, grad=grad)
+    v, g = ei_target(model, X, y_star, log=log, mo=mo, grad=grad)
     la, dla = _log_aei_factors(model, mo, level, grad=grad, alpha1_power=alpha1_power)
     if not grad:
         if log:
