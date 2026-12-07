@@ -19,10 +19,10 @@ The target-only designs (11 or 22 full curves) start with the same `full` config
 model is scored on the configurations that none of the designs use (1920 or 1840 of them).
 
 Models (the settings of the BO arms):
-  rff_nl, rff_l : MF_RFF_bayes with the non-linear / linear link (bo_settings.MODELS), L = 2 and L = 3
-  gp_mf         : BoTorch SingleTaskMultiFidelityGP, fidelity input s = epochs / 51 (as harness/bo_gp.py)
-  rff_l1        : MF_RFF_bayes with one level (the 'L=1 LogEI' surrogate), target-only design
-  gp_sf         : BoTorch SingleTaskGP (the 'GP LogEI' surrogate), target-only design
+  rff_nl, rff_l : MF_RFF_bayes with the non-linear / linear link (MODELS below), L = 2 and L = 3
+  gp_mf         : BoTorch SingleTaskMultiFidelityGP, fidelity input s = epochs / 51
+  rff_l1        : MF_RFF_bayes with one level (the rff_l1 arm's surrogate), target-only design
+  gp_sf         : BoTorch SingleTaskGP (the gp_ei arm's surrogate), target-only design
 The outputs go through the BO output transform, log of the error capped at 1, refitted on each
 training set. Scores are computed in those units, on the target, with each model's predictive mean
 and total predictive variance (observation noise included), treated as Gaussian:
@@ -79,7 +79,7 @@ METRICS = ('rmse_all', 'rmse_top', 'rho_all', 'rho_top', 'regret', 'nll', 'crps'
 LOWER_BETTER = {'rmse_all', 'rmse_top', 'regret', 'nll', 'crps'}
 Z90 = norm.ppf(0.95)
 
-# Settings study: each variant changes the BO settings (bo_settings.MODELS) of the MF-RFF models
+# Settings study: each variant changes the settings (MODELS above) of the MF-RFF models
 VARIANTS = {
     'baseline': {},
     'nugget_floor': dict(nugget_bounds=(-4.0, 0.0)),
@@ -171,7 +171,8 @@ def fit_rff(settings, X_list, y_list, X_test, seed):
 
 
 def fit_gp(X_list, y_list, s_lev, X_test):
-    """BoTorch GP as in harness/bo_gp.py: maximizes -y; SingleTaskGP for one level, else the MF GP."""
+    """BoTorch GP as in the GP arms of harness/replay.py: maximizes -y; SingleTaskGP for one level, else
+    the MF GP."""
     import torch
     from botorch.models import SingleTaskGP, SingleTaskMultiFidelityGP
     from botorch.models.transforms import Standardize

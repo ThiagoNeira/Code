@@ -3,12 +3,7 @@
 Checks for Bayesian optimization (BO) with MF_RFF_bayes. Run from Python/:
     python -m bo_experiments.bo_test          (all phases)
     python -m bo_experiments.bo_test 2        (phase 2 only; several phases: 1 2)
-No GPy needed. Exit code 1 if a check fails. Phase 5 needs mf-prior-bench and the PD1 surrogates
-(harness/hpo_benchmarks.py); its PD1 checks are skipped without them.
-
-Phase 5 (HPO): S1 the harness transform option keeps the phase-4 settings signature; for each PD1
-task with a surrogate, H1 the oracle equals mf-prior-bench's query and H2 it pickles without the
-model; H3 the momentum change of coordinates maps unit 0 / 1 to the package's momentum bounds.
+No GPy needed. Exit code 1 if a check fails. The phases are 1, 2, 3, 7 and 8.
 
 Phase 1 (model API), on noisy, non-nested designs (the BO setting) with the BO model settings
 (generic bandwidth boxes, nugget box (-8, 0)), for a non-linear and a linear 2-level model, a
@@ -49,7 +44,7 @@ Phase 2c (bo/transforms.py):
   T1. round trip, monotonicity, divergence cap and mask, cap fallback, pooled fit, log rejects y <= 0.
 Phase 3f (pool mode, stage P3): P1 candidate_mask; P2 bo_select over a candidate set = brute-force
   argmax per unit cost for every criterion; P3 a prefix-mode pool loop never repeats a pair.
-Phase 8 (replay harness, harness/replay.py, synthetic curves): Q1 lookups and prefix observations
+Phase 8 (replay harness, harness/replay.py, generated curves): Q1 lookups and prefix observations
   (promotions restart at full cost); Q2 MF-RFF pool loop: cost accounting, no repeated pair; Q3
   random search; Q4 Hyperband bracket sizes and cost; Q5 pool MFKG (discrete KG exactness, MF-RFF and
   GP loops, GP KG vs BoTorch fantasies); Q6 BOHB and DEHB.
@@ -968,152 +963,6 @@ def phase3():
     phase3_plot()
 
 
-# =====================================================================
-# Phase 4: benchmarks and baselines of the study
-# =====================================================================
-def phase4():
-    from scipy.optimize import minimize
-    from harness import test_functions as tf
-    from harness.bo_baselines import random_search, hyperband
-    from harness.bo_experiment import _on_grid_nan
-
-    print("Phase 4a: optimization benchmarks (harness/test_functions.py)")
-    known = {
-        'perdikaris': (tf.perdikaris_f2, [[0.0619146896]]),
-        'branin': (tf.branin_l2, [[(-np.pi + 5) / 15, 12.275 / 15], [(np.pi + 5) / 15, 2.275 / 15],
-                                  [(9.42478 + 5) / 15, 2.475 / 15]]),
-        'hartmann3': (tf.hartmann3_l1, [[0.114614, 0.555649, 0.852547]]),
-        'hartmann6': (tf.hartmann6_l1, [[0.20169, 0.150011, 0.476874, 0.275332, 0.311652, 0.6573]]),
-    }
-    for name, (f, xs) in known.items():
-        xs = np.array(xs)
-        d = xs.shape[1]
-        at = f(xs)
-        U = qmc.Sobol(d, scramble=True, seed=0).random(4096)
-        best = min(minimize(lambda u: f(u[None])[0], u0, bounds=[(0, 1)] * d, method='L-BFGS-B',
-                            options={'ftol': 1e-15, 'gtol': 1e-12}).fun for u0 in U[np.argsort(f(U))[:20]])
-        report_bool(f"P1 {name}: f at the known minimizer(s) {np.round(at, 6).tolist()} = F_STAR "
-                    f"{tf.F_STAR[name]:.6f} (1e-5), multistart finds nothing lower ({best:.10f})",
-                    np.all(np.abs(at - tf.F_STAR[name]) < 1e-5) and best >= tf.F_STAR[name] - 1e-9)
-
-    print("\nPhase 4b: baselines (harness/bo_baselines.py) and the cost grid")
-    f0 = lambda X: np.sum(X, axis=1)                         # deterministic oracles: ranking is checkable
-    f1 = lambda X: np.sum((X - 0.3) ** 2, axis=1)
-    rng = np.random.default_rng(0)
-    recs = random_search(f1, f1, 0.0, 10.0, 95.0, rng.random((3, 2)), rng, 2, 1)
-    report_bool(f"B1 random search: {len(recs)} target evaluations of cost 10 within budget 95, regret >= 0",
-                len(recs) == 9 and recs[-1]['spent'] == 90.0 and all(r['regret'] >= 0 for r in recs))
-    calls = []
-
-    def logged(level, f):
-        def g(X):
-            calls.append((level, X[0].copy(), float(f(X)[0])))
-            return f(X)
-        return g
-    recs = hyperband([logged(0, f0), logged(1, f1)], f1, 0.0, [1.0, 10.0], 13.0, np.random.default_rng(1), 2)
-    lvl0 = [c for c in calls if c[0] == 0]
-    lvl1 = [c for c in calls if c[0] == 1]
-    promoted_ok = len(lvl0) == 3 and len(lvl1) == 1 and np.allclose(lvl1[0][1], min(lvl0, key=lambda c: c[2])[1])
-    report_bool("B2 hyperband (L=2, eta=3): first bracket evaluates 3 configurations at level 0 and promotes the "
-                "best one to level 1; spend 13 = budget", promoted_ok and recs[-1]['spent'] == 13.0)
-    recs = hyperband([f0, f1], f1, 0.0, [1.0, 10.0], 200.0, np.random.default_rng(2), 2)
-    report_bool(f"B2 hyperband within budget 200 (spent {recs[-1]['spent']:g}), both levels used",
-                recs[-1]['spent'] <= 200.0 and {r['level'] for r in recs} == {0, 1})
-    g = _on_grid_nan(np.array([50.0, 60.0, 80.0]), np.array([3.0, 2.0, 1.0]), np.array([0.0, 49.9, 50.0, 70.0, 100.0]))
-    report_bool(f"B3 cost grid: NaN before the first record, then a step function ({g.tolist()})",
-                np.isnan(g[:2]).all() and g[2:].tolist() == [3.0, 2.0, 1.0])
-
-
-def phase5():
-    import os
-    import pickle
-    from harness.bo_experiment import _settings_signature
-    print("Phase 5: HPO benchmarks (harness/hpo_benchmarks.py) and the harness transform option")
-
-    # S1: the output-transform option leaves the signature of the earlier studies unchanged
-    args = ("p", 1, [1, 10], [4, 2], 50, {'nl': {'linear': False}}, ['logei'], ['random'], 0.05, 0, {}, True)
-    old = repr((args[0], args[1], [1.0, 10.0], [4, 2], 50.0, [('nl', [('linear', False)])], ['logei'],
-                ['random'], 0.05, 0, [], True))
-    report_bool("S1 settings signature without a transform = the phase-4 format (finished studies resume)",
-                _settings_signature(*args) == old
-                and _settings_signature(*args, transform={'kind': 'log', 'cap': 1.0}) != old)
-
-    try:
-        import mfpbench.pd1.benchmarks as mb
-        from harness.hpo_benchmarks import PD1Oracle, PD1_TASKS, pd1_max_epoch, data_root
-    except ImportError as e:
-        print(f"    SKIP  PD1 checks: {e} (pip install \"mf-prior-bench[pd1]\")")
-        return
-    rng = np.random.default_rng(0)
-    for task in PD1_TASKS:
-        E = pd1_max_epoch(task)
-        o = PD1Oracle(task, E)
-        if not os.path.exists(o.surrogate_path):
-            print(f"    SKIP  {task}: no surrogate at {o.surrogate_path}")
-            continue
-        B = getattr(mb, PD1_TASKS[task][0])(datadir=os.path.join(data_root(), 'pd1'))
-        U = rng.random((5, 4))
-        ref = []
-        for c in o.space.configs(U):
-            c['opt_momentum'] = 1.0 - c.pop('one_minus_momentum')
-            ref.append(B.query(c, at=E).as_dict()['valid_error_rate'])
-        report(f"H1 {task}: oracle = mf-prior-bench query (5 configurations)", np.max(np.abs(o(U) - ref)), 1e-12)
-        o2 = pickle.loads(pickle.dumps(o))
-        report_bool(f"H2 {task}: the pickled oracle holds no model and gives the same values",
-                    len(pickle.dumps(o)) < 100_000 and np.array_equal(o2(U), o(U)))
-
-    task = next(iter(PD1_TASKS))
-    o = PD1Oracle(task, pd1_max_epoch(task))
-    hp = mb.__dict__[PD1_TASKS[task][0]]._create_space()['opt_momentum']
-    j = o.space.names.index('one_minus_momentum')
-    ends = o.space.from_unit(np.array([[0.5] * 4, [0.5] * 4]) + np.eye(4)[j] * np.array([[-0.5], [0.5]]))[:, j]
-    report_bool(f"H3 momentum coordinate: unit 0 / 1 -> opt_momentum {1 - ends[0]:.6g} / {1 - ends[1]:.6g} "
-                f"= the package's upper / lower bound", np.allclose(1 - ends, [hp.upper, hp.lower]))
-
-
-def phase6():
-    """BoTorch GP baselines (harness/bo_gp.py) on a small two-level problem."""
-    print("Phase 6: BoTorch GP baselines (harness/bo_gp.py)")
-    try:
-        import botorch  # noqa: F401
-    except ImportError as e:
-        print(f"    SKIP  GP baselines: {e} (pip install botorch)")
-        return
-    from harness.bo_gp import run_gp_loop
-    from harness.test_functions import F_STAR, branin_l1, branin_l2
-    d, costs, budget = 2, [0.1, 1.0], 6.5            # 1.7 to spend: a few decisions
-    f_T, fs = branin_l2, F_STAR['branin']
-    rng0 = np.random.default_rng(0)
-    X0, X1 = rng0.random((8, d)), rng0.random((4, d))
-    Xt = rng0.random((64, d))
-
-    def noisy(fs_, sd):
-        r = np.random.default_rng([1, 1])
-        return [lambda X, f=f, s=s: f(X) + s * r.standard_normal(len(np.atleast_2d(X))) for f, s in zip(fs_, sd)]
-
-    t0 = time.perf_counter()
-    for kind, orc, c, Xi in (('logei', [f_T], [1.0], [X1]), ('mf_logei', [branin_l1, f_T], costs, [X0, X1])):
-        yi = [o(X) for o, X in zip(noisy([branin_l1, f_T][-len(orc):], [1.0] * len(orc)), Xi)]
-        runs = [run_gp_loop(kind, d, noisy(orc, [1.0] * len(orc)), c, budget, Xi, yi, f_T, fs,
-                            X_test=Xt, y_test=f_T(Xt), seed=3) for _ in range(2)]
-        r = runs[0]
-        n_dec = len(r['levels'])
-        report_bool(f"B1 {kind}: records consistent ({n_dec} decisions, spent {r['spent'][0]:.1f} -> "
-                    f"{r['spent'][-1]:.1f} <= {budget}, {r['n_fallback']} fallback(s))",
-                    len(r['spent']) == n_dec + 1 and np.all(np.diff(r['spent']) > 0)
-                    and r['spent'][-1] <= budget + 1e-9 and r['n_fallback'] == 0
-                    and np.all(np.isfinite(r['regret_in'])) and np.all(np.isfinite(r['rmse'])))
-        report_bool(f"B2 {kind}: every regret >= 0 against the known minimum "
-                    f"(final regret_in {r['regret_in'][-1]:.3g}, regret_gl {r['regret_gl'][-1]:.3g})",
-                    np.all(r['regret_in'] >= -1e-9) and np.all(r['regret_gl'] >= -1e-9))
-        levels_ok = set(r['levels'].tolist()) <= ({0} if kind == 'logei' else {0, 1})
-        report_bool(f"B3 {kind}: levels chosen {np.bincount(r['levels'], minlength=len(c)).tolist()} are valid", levels_ok)
-        report_bool(f"B4 {kind}: same seed -> identical records",
-                    all(np.array_equal(runs[0][k], runs[1][k], equal_nan=True)
-                        for k in ('spent', 'regret_in', 'regret_gl', 'rmse', 'levels')))
-    print(f"    ({time.perf_counter() - t0:.0f} s)")
-
-
 def phase7():
     """
     Augmented EI (acquisition.mf_ei) on the phase-1 designs:
@@ -1146,7 +995,7 @@ def phase7():
 
 def phase8():
     """
-    Replay harness (harness/replay.py, stage P3) on synthetic learning curves (no LCBench needed):
+    Replay harness (harness/replay.py, stage P3) on generated learning curves (no LCBench needed):
       Q1. exact lookups: Curves.value(i, l) = val[i, epochs[l]]; a record's regret and test error.
       Q2. MF-RFF pool loop (prefix, promotions restart): spent = initial cost + sum of cost[level] over
           the decisions; no repeated pair and no pair below an observed level; data = stored values.
@@ -1161,12 +1010,12 @@ def phase8():
       Q7. L = 3 (stage P5): prefix records and restart cost with epochs {5, 17, 51}; lcbench_bo's L = 3
           design (the L = 2 design's full curves, disjoint levels); an MF-RFF loop with alpha_1^2
           (accounting as Q2).
-      Q8. TaskSet (stage P6, harness/taskset.py) on synthetic arrays: unit coordinates, capping at the
+      Q8. TaskSet (stage P6, harness/taskset.py) on generated arrays: unit coordinates, capping at the
           initial loss, the eligibility rule, load(); an alpha_1^2 loop on capped loss curves with
           levels {5, 50} (accounting as Q2).
     """
     from harness.replay import Curves, run_rff, run_gp, random_search, hyperband, _init_cost, _prefix_observe
-    print("Phase 8: replay harness on synthetic learning curves")
+    print("Phase 8: replay harness on generated learning curves")
     rng = np.random.default_rng(0)
     n, d, E = 120, 3, 51
     U = rng.random((n, d))
@@ -1251,7 +1100,7 @@ def phase8():
                          select_kw={'alpha1_power': 2.0})
     accounting("Q7 MF-RFF MF-LogEI, L = 3, alpha_1^2", info, init3, recs, budget3, C=C3)
 
-    # ---- Q8. TaskSet (stage P6, harness/taskset.py) on synthetic arrays: unit coordinates, capping,
+    # ---- Q8. TaskSet (stage P6, harness/taskset.py) on generated arrays: unit coordinates, capping,
     # eligibility, load(), and an alpha_1^2 loop on capped loss curves with levels {5, 50}
     import tempfile
     from harness import taskset as ts
@@ -1437,12 +1286,11 @@ def phase8():
     accounting("Q5 GP MFKG", info, init, recs, budget)
 
 
-PHASES = {'1': phase1, '2': phase2, '3': phase3, '4': phase4, '5': phase5, '6': phase6, '7': phase7,
-          '8': phase8}
+PHASES = {'1': phase1, '2': phase2, '3': phase3, '7': phase7, '8': phase8}
 
 if __name__ == "__main__":
     chosen = [a for a in sys.argv[1:] if a in PHASES] or list(PHASES)
-    if {'6', '8'} & set(chosen):
+    if '8' in chosen:
         try:                     # Windows: torch's DLLs fail to load once the model's BLAS has run
             import torch  # noqa: F401
         except ImportError:

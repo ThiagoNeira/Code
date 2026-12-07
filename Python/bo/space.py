@@ -101,7 +101,7 @@ class SearchSpace:
 
     @classmethod
     def unit_cube(cls, d):
-        """d linear float parameters on [0, 1] (the synthetic test functions)."""
+        """d linear float parameters on [0, 1]."""
         return cls([Param(f"x{j + 1}", 0.0, 1.0) for j in range(d)])
 
     def to_unit(self, configs):

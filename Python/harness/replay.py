@@ -27,9 +27,9 @@ Arms:
                  target configurations).
   run_rff_mfkg   MF_RFF_bayes with the pool MFKG criterion (below); the KG inputs come from the
                  model's coupled draws (Gaussian conditioning on the draws, as ALC). In-sample.
-  run_gp         BoTorch GP arms, scored exactly on the pool: 'logei' (SingleTaskGP with qLogNEI, as
-                 harness/bo_gp.py) and 'mfkg' (SingleTaskMultiFidelityGP, fidelity input
-                 epochs / final, with the pool MFKG criterion). In-sample recommendation.
+  run_gp         BoTorch GP arms, scored exactly on the pool: 'logei' (SingleTaskGP with qLogNEI) and
+                 'mfkg' (SingleTaskMultiFidelityGP, fidelity input epochs / final, with the pool
+                 MFKG criterion). In-sample recommendation.
   random_search  target evaluations of random unseen configurations after the initial target ones;
                  recommendation: the best observed target value.
   hyperband      Hyperband (Li et al. 2017) over the pool with any list of rung epochs, eta = 3,

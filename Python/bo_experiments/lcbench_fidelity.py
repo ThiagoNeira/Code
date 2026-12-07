@@ -8,7 +8,7 @@ The objective is the validation balanced error (1 - balanced accuracy) after the
 the error after e epochs ranks the configurations by their final error:
   - rho_all : Spearman correlation over all 2000 configurations;
   - rho_top : Spearman correlation among the best 10% by final error (200 configurations), the
-              region BO works in (the same statistic as the PD1 fidelity sweep);
+              region BO works in;
   - overlap : the share of the final best 10% that are also in the best 10% at epoch e;
   - cost    : the median over configurations of time[e] / time[51], the cost ratio of a prefix.
 It also reports per dataset what bears on the objective:
