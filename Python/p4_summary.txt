@@ -1,0 +1,99 @@
+
+35 datasets, replicates per arm: rff_mf_ei 10, rff_mfkg 10, rff_l1 10, gp_mfkg 10, gp_ei 10, random 10, hb2 10, hb4 10, bohb 10, dehb 10
+
+all datasets (35): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.0233     0.0033   0.1811       0.0036    322.6           0.87
+  rff_mfkg         0.0163     0.0047   0.1805       0.0084    134.9           0.80
+  rff_l1           0.0208     0.0064   0.1944       0.0085     11.6              -
+  gp_mfkg          0.0247     0.0081   0.1892       0.0090    596.1           0.91
+  gp_ei            0.0165     0.0045   0.1801       0.0083     17.7              -
+  random           0.0242     0.0162   0.2425            -      0.0              -
+  hb2              0.0249     0.0172   0.2434            -      0.0              -
+  hb4              0.0208     0.0107   0.2310            -      0.0              -
+  bohb             0.0136     0.0073   0.2094            -      0.1              -
+  dehb             0.0158     0.0108   0.2384            -      3.5              -
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half: 11/35 (ties 0) p=0.158   budget: 19/35 (ties 0) p=0.441
+    rff_mfkg vs gp_ei  half: 13/35 (ties 0) p=0.422   budget: 14/35 (ties 1) p=0.489
+    rff_mfkg vs gp_mfkg half: 31/35 (ties 0) p=0.000   budget: 26/35 (ties 0) p=0.006
+    rff_mfkg vs rff_mf_ei half: 23/35 (ties 0) p=0.158   budget: 14/35 (ties 1) p=0.122
+    gp_mfkg vs gp_ei   half:  6/35 (ties 0) p=0.013   budget: 11/35 (ties 0) p=0.011
+    rff_mf_ei vs rff_l1 half: 13/35 (ties 0) p=0.916   budget: 21/35 (ties 1) p=0.046
+    rff_l1 vs gp_ei    half:  3/35 (ties 0) p=0.000   budget: 12/35 (ties 0) p=0.019
+    rff_mf_ei vs random half: 20/35 (ties 0) p=0.021   budget: 29/35 (ties 0) p=0.000
+    rff_mf_ei vs hb4   half: 14/35 (ties 0) p=0.815   budget: 28/35 (ties 0) p=0.000
+    rff_mf_ei vs bohb  half:  7/35 (ties 0) p=0.009   budget: 23/35 (ties 0) p=0.002
+    rff_mf_ei vs dehb  half: 10/35 (ties 0) p=0.149   budget: 29/35 (ties 1) p=0.000
+    rff_mfkg vs bohb   half:  9/35 (ties 0) p=0.014   budget: 24/35 (ties 0) p=0.002
+    rff_mfkg vs dehb   half: 13/35 (ties 0) p=0.245   budget: 29/35 (ties 0) p=0.000
+    gp_ei vs bohb      half: 10/35 (ties 0) p=0.017   budget: 24/35 (ties 0) p=0.005
+    gp_ei vs dehb      half: 14/35 (ties 0) p=0.232   budget: 32/35 (ties 0) p=0.000
+  stage P gate: rff_mf_ei / rff_mfkg vs gp_ei, regret at the budget; one-sided Wilcoxon (H1: lower regret), Holm over 2 tests, alpha 0.05
+    rff_mf_ei  better on 19/35   p one-sided=0.2206   p Holm=0.4413   fail
+    rff_mfkg   better on 14/35   p one-sided=0.7557   p Holm=0.7557   fail
+    gate: not passed
+
+informative datasets (18): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.0278     0.0012   0.1805       0.0012    316.9           0.88
+  rff_mfkg         0.0192     0.0025   0.1799       0.0033    133.9           0.78
+  rff_l1           0.0245     0.0065   0.1883       0.0065     11.1              -
+  gp_mfkg          0.0293     0.0032   0.1871       0.0028    565.0           0.90
+  gp_ei            0.0187     0.0017   0.1795       0.0040     17.7              -
+  random           0.0320     0.0224   0.2605            -      0.0              -
+  hb2              0.0390     0.0247   0.2653            -      0.0              -
+  hb4              0.0242     0.0135   0.2138            -      0.0              -
+  bohb             0.0140     0.0057   0.1961            -      0.1              -
+  dehb             0.0196     0.0150   0.2426            -      3.5              -
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half:  6/18 (ties 0) p=0.442   budget: 14/18 (ties 0) p=0.007
+    rff_mfkg vs gp_ei  half:  8/18 (ties 0) p=0.932   budget:  8/18 (ties 1) p=0.831
+    rff_mfkg vs gp_mfkg half: 16/18 (ties 0) p=0.014   budget: 13/18 (ties 0) p=0.304
+    rff_mfkg vs rff_mf_ei half: 12/18 (ties 0) p=0.417   budget:  3/18 (ties 1) p=0.007
+    gp_mfkg vs gp_ei   half:  4/18 (ties 0) p=0.304   budget:  8/18 (ties 0) p=0.609
+    rff_mf_ei vs rff_l1 half:  7/18 (ties 0) p=0.442   budget: 17/18 (ties 1) p=0.000
+    rff_l1 vs gp_ei    half:  1/18 (ties 0) p=0.001   budget:  4/18 (ties 0) p=0.012
+    rff_mf_ei vs random half: 12/18 (ties 0) p=0.027   budget: 17/18 (ties 0) p=0.000
+    rff_mf_ei vs hb4   half:  8/18 (ties 0) p=0.551   budget: 18/18 (ties 0) p=0.000
+    rff_mf_ei vs bohb  half:  4/18 (ties 0) p=0.369   budget: 15/18 (ties 0) p=0.001
+    rff_mf_ei vs dehb  half:  6/18 (ties 0) p=0.899   budget: 17/18 (ties 1) p=0.000
+    rff_mfkg vs bohb   half:  7/18 (ties 0) p=0.347   budget: 14/18 (ties 0) p=0.002
+    rff_mfkg vs dehb   half:  9/18 (ties 0) p=0.640   budget: 17/18 (ties 0) p=0.000
+    gp_ei vs bohb      half:  5/18 (ties 0) p=0.108   budget: 12/18 (ties 0) p=0.027
+    gp_ei vs dehb      half:  9/18 (ties 0) p=0.832   budget: 17/18 (ties 0) p=0.000
+
+uninformative datasets (17): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.0199     0.0074   0.2431       0.0121    331.7           0.87
+  rff_mfkg         0.0161     0.0081   0.2423       0.0128    184.1           0.81
+  rff_l1           0.0155     0.0064   0.2434       0.0104     11.9              -
+  gp_mfkg          0.0204     0.0115   0.2404       0.0143    730.4           0.92
+  gp_ei            0.0154     0.0067   0.2419       0.0128     17.7              -
+  random           0.0203     0.0141   0.2425            -      0.0              -
+  hb2              0.0148     0.0131   0.2434            -      0.0              -
+  hb4              0.0124     0.0106   0.2445            -      0.0              -
+  bohb             0.0136     0.0116   0.2430            -      0.1              -
+  dehb             0.0132     0.0107   0.2316            -      3.6              -
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half:  5/17 (ties 0) p=0.378   budget:  5/17 (ties 0) p=0.284
+    rff_mfkg vs gp_ei  half:  5/17 (ties 0) p=0.225   budget:  6/17 (ties 0) p=0.548
+    rff_mfkg vs gp_mfkg half: 15/17 (ties 0) p=0.017   budget: 13/17 (ties 0) p=0.004
+    rff_mfkg vs rff_mf_ei half: 11/17 (ties 0) p=0.378   budget: 11/17 (ties 0) p=0.579
+    gp_mfkg vs gp_ei   half:  2/17 (ties 0) p=0.011   budget:  3/17 (ties 0) p=0.005
+    rff_mf_ei vs rff_l1 half:  6/17 (ties 0) p=0.678   budget:  4/17 (ties 0) p=0.132
+    rff_l1 vs gp_ei    half:  2/17 (ties 0) p=0.003   budget:  8/17 (ties 0) p=0.548
+    rff_mf_ei vs random half:  8/17 (ties 0) p=0.353   budget: 12/17 (ties 0) p=0.023
+    rff_mf_ei vs hb4   half:  6/17 (ties 0) p=0.284   budget: 10/17 (ties 0) p=0.159
+    rff_mf_ei vs bohb  half:  3/17 (ties 0) p=0.011   budget:  8/17 (ties 0) p=0.431
+    rff_mf_ei vs dehb  half:  4/17 (ties 0) p=0.057   budget: 12/17 (ties 0) p=0.040
+    rff_mfkg vs bohb   half:  2/17 (ties 0) p=0.005   budget: 10/17 (ties 0) p=0.284
+    rff_mfkg vs dehb   half:  4/17 (ties 0) p=0.009   budget: 12/17 (ties 0) p=0.031
+    gp_ei vs bohb      half:  5/17 (ties 0) p=0.089   budget: 12/17 (ties 0) p=0.089
+    gp_ei vs dehb      half:  5/17 (ties 0) p=0.109   budget: 15/17 (ties 0) p=0.002

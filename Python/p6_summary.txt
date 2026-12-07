@@ -1,0 +1,84 @@
+TaskSet (P6): regret = log(final valid1 loss of the recommendation) - log(pool's best), seed 0
+
+100 datasets, replicates per arm: rff_mf_ei 10, rff_l1 10, gp_ei 10, random 10, bohb 10, rff_ad2 10
+
+all datasets (100): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.1729     0.0153   1.4687       0.0344    232.0           0.90
+  rff_l1           0.1637     0.0486   1.4879       0.0553      7.8              -
+  gp_ei            0.1619     0.0461   1.4455       0.0621     14.3              -
+  random           0.2183     0.1323   1.6981            -      0.0              -
+  bohb             0.0729     0.0338   1.4695            -      0.1              -
+  rff_ad2          0.1037     0.0160   1.4256       0.0352    177.2           0.86
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half: 44/100 (ties 0) p=0.837   budget: 82/100 (ties 0) p=0.000
+    rff_mf_ei vs rff_l1 half: 44/100 (ties 0) p=0.687   budget: 82/100 (ties 0) p=0.000
+    rff_l1 vs gp_ei    half: 54/100 (ties 0) p=0.315   budget: 48/100 (ties 0) p=0.216
+    rff_mf_ei vs random half: 64/100 (ties 0) p=0.000   budget: 94/100 (ties 0) p=0.000
+    rff_mf_ei vs bohb  half: 14/100 (ties 0) p=0.000   budget: 71/100 (ties 0) p=0.000
+    gp_ei vs bohb      half:  7/100 (ties 0) p=0.000   budget: 28/100 (ties 0) p=0.000
+    rff_ad2 vs rff_mf_ei half: 82/100 (ties 4) p=0.000   budget: 52/100 (ties 8) p=0.243
+    rff_ad2 vs gp_ei   half: 70/100 (ties 0) p=0.000   budget: 92/100 (ties 0) p=0.000
+    rff_ad2 vs rff_l1  half: 65/100 (ties 0) p=0.000   budget: 88/100 (ties 0) p=0.000
+    rff_ad2 vs bohb    half: 32/100 (ties 0) p=0.002   budget: 77/100 (ties 0) p=0.000
+    rff_ad2 vs random  half: 77/100 (ties 0) p=0.000   budget: 97/100 (ties 0) p=0.000
+  P6 gate (log regret, primary): rff_ad2 vs gp_ei, regret at the budget; one-sided Wilcoxon (H1: lower regret), one test, no correction, alpha 0.05
+    rff_ad2    better on 92/100   p one-sided=0.0000   p Holm=0.0000   PASS
+    gate: PASSED by rff_ad2
+
+informative datasets (80): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.1806     0.0113   1.5732       0.0242    215.2           0.89
+  rff_l1           0.1687     0.0486   1.6406       0.0545      7.8              -
+  gp_ei            0.1705     0.0449   1.6125       0.0592     14.5              -
+  random           0.2221     0.1401   1.8407            -      0.0              -
+  bohb             0.0730     0.0308   1.5972            -      0.1              -
+  rff_ad2          0.1037     0.0119   1.5755       0.0236    174.1           0.86
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half: 37/80 (ties 0) p=0.708   budget: 72/80 (ties 0) p=0.000
+    rff_mf_ei vs rff_l1 half: 39/80 (ties 0) p=0.867   budget: 72/80 (ties 0) p=0.000
+    rff_l1 vs gp_ei    half: 42/80 (ties 0) p=0.763   budget: 35/80 (ties 0) p=0.062
+    rff_mf_ei vs random half: 57/80 (ties 0) p=0.000   budget: 80/80 (ties 0) p=0.000
+    rff_mf_ei vs bohb  half: 11/80 (ties 0) p=0.000   budget: 64/80 (ties 0) p=0.000
+    gp_ei vs bohb      half:  2/80 (ties 0) p=0.000   budget: 22/80 (ties 0) p=0.000
+    rff_ad2 vs rff_mf_ei half: 67/80 (ties 3) p=0.000   budget: 36/80 (ties 8) p=0.857
+    rff_ad2 vs gp_ei   half: 60/80 (ties 0) p=0.000   budget: 77/80 (ties 0) p=0.000
+    rff_ad2 vs rff_l1  half: 58/80 (ties 0) p=0.000   budget: 74/80 (ties 0) p=0.000
+    rff_ad2 vs bohb    half: 27/80 (ties 0) p=0.001   budget: 67/80 (ties 0) p=0.000
+    rff_ad2 vs random  half: 67/80 (ties 0) p=0.000   budget: 80/80 (ties 0) p=0.000
+
+uninformative datasets (20): median over datasets of the mean over replicates
+  arm         regret@half   regret@B   test@B  pool-wide@B   time s  low-fid share
+  rff_mf_ei        0.1170     0.0478   1.1299       0.0637    325.9           0.92
+  rff_l1           0.0800     0.0520   1.1165       0.0710      8.0              -
+  gp_ei            0.1010     0.0539   1.1686       0.1187     14.3              -
+  random           0.1077     0.0684   1.2116            -      0.0              -
+  bohb             0.0594     0.0436   0.8929            -      0.1              -
+  rff_ad2          0.1038     0.0503   1.0833       0.0651    234.2           0.88
+  (pool-wide@B: regret of the model's best predicted configuration over the whole pool, trained to the
+   final epoch or not: a diagnostic for model arms; the main metric is the in-sample regret)
+  paired over datasets (in-sample regret, mean over replicates): 'wins' = datasets where A < B; Wilcoxon p
+    rff_mf_ei vs gp_ei half:  7/20 (ties 0) p=0.430   budget: 10/20 (ties 0) p=0.701
+    rff_mf_ei vs rff_l1 half:  5/20 (ties 0) p=0.083   budget: 10/20 (ties 0) p=0.898
+    rff_l1 vs gp_ei    half: 12/20 (ties 0) p=0.216   budget: 13/20 (ties 0) p=0.409
+    rff_mf_ei vs random half:  7/20 (ties 0) p=1.000   budget: 14/20 (ties 0) p=0.024
+    rff_mf_ei vs bohb  half:  3/20 (ties 0) p=0.040   budget:  7/20 (ties 0) p=0.388
+    gp_ei vs bohb      half:  5/20 (ties 0) p=0.012   budget:  6/20 (ties 0) p=0.048
+    rff_ad2 vs rff_mf_ei half: 15/20 (ties 1) p=0.005   budget: 16/20 (ties 0) p=0.021
+    rff_ad2 vs gp_ei   half: 10/20 (ties 0) p=0.596   budget: 15/20 (ties 0) p=0.015
+    rff_ad2 vs rff_l1  half:  7/20 (ties 0) p=0.498   budget: 14/20 (ties 0) p=0.040
+    rff_ad2 vs bohb    half:  5/20 (ties 0) p=0.245   budget: 10/20 (ties 0) p=0.956
+    rff_ad2 vs random  half: 10/20 (ties 0) p=0.189   budget: 17/20 (ties 0) p=0.000
+  P6 secondary, normalized regret, (loss - best) / (initial - best): rff_ad2 vs gp_ei, regret at the budget; one-sided Wilcoxon (H1: lower regret), one test, no correction, alpha 0.05
+    rff_ad2    better on 92/100   p one-sided=0.0000   p Holm=0.0000   PASS
+    gate: PASSED by rff_ad2
+  P6 secondary, unnormalized regret (loss units): rff_ad2 vs gp_ei, regret at the budget; one-sided Wilcoxon (H1: lower regret), one test, no correction, alpha 0.05
+    rff_ad2    better on 92/100   p one-sided=0.0000   p Holm=0.0000   PASS
+    gate: PASSED by rff_ad2
+  P6 secondary, seed-mean regret over the 5 seeds, normalized by scale_mean: rff_ad2 vs gp_ei, regret at the budget; one-sided Wilcoxon (H1: lower regret), one test, no correction, alpha 0.05
+    rff_ad2    better on 85/100   p one-sided=0.0000   p Holm=0.0000   PASS
+    gate: PASSED by rff_ad2

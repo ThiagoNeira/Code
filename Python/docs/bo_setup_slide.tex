@@ -1,5 +1,8 @@
-% bo_setup_slide.tex -- Beamer slides: setup of the replayed BO experiment on LCBench (EI arm).
-% One slide per part: model, priors, acquisition, one BO iteration, baselines, LCBench.
+% bo_setup_slide.tex -- Beamer slides: multi-fidelity BO with the linear MF-RFF model (EI arm),
+% then its test on LCBench, kept separate.
+% Part I (general, L levels): model, priors, acquisition, one BO iteration.
+% Part II (LCBench test): data, replay protocol, baselines.
+% Notation follows docs/RFF_MF/main.tex: levels l = 1..L, target L.
 % Compile twice (frame numbers).
 \documentclass[aspectratio=169,10pt]{beamer}
 \usepackage[T1]{fontenc}
@@ -22,108 +25,117 @@
 % heading inside a slide
 \newcommand{\hd}[1]{\par\vspace{6pt}{\usebeamercolor[fg]{structure}\bfseries #1}\par\vspace{1pt}}
 
+% divider slide between the two parts
+\newcommand{\partslide}[2]{%
+  \begin{frame}
+  \vfill\centering
+  {\usebeamercolor[fg]{structure}\Large\bfseries #1\par}
+  \vspace{8pt}{\normalsize #2\par}
+  \vfill
+  \end{frame}}
+
 \DeclareMathOperator{\Var}{Var}
 \DeclareMathOperator{\Corr}{Corr}
 \DeclareMathOperator{\IG}{IG}
 \DeclareMathOperator{\GammaD}{Gamma}
-\DeclareMathOperator{\NLML}{NLML}
 \DeclareMathOperator{\EI}{EI}
 \DeclareMathOperator{\LSE}{logsumexp}
 \DeclareMathOperator*{\argmin}{arg\,min}
 \DeclareMathOperator*{\argmax}{arg\,max}
 \newcommand{\T}{^{\mathsf T}}
 \newcommand{\N}{\mathcal N}
+\newcommand{\D}{\mathcal D}
+\newcommand{\s}{^{(s)}}
 
 \begin{document}
 
 % =====================================================================
-\begin{frame}{Linear MF-RFF model ($L=2$)}
+\partslide{Part I: multi-fidelity BO with the linear MF-RFF model}
+          {General method: $L$ fidelity levels, level $L$ is the target}
+
+% =====================================================================
+\begin{frame}{Linear MF-RFF model ($L$ levels): model, priors, posterior}
 \small\tightlists
 \vspace{-4pt}
 \[
-  y_0(x)=\phi_0(x)\T w+\varepsilon_0,\qquad
-  y_1(x)=\phi_1(x)\T\beta+\rho\,f_0(x)+\varepsilon_1,\qquad
-  \varepsilon_l\sim\N(0,\sigma_l^2)
+  f_1(x)=\phi_1(x)\T\gamma_1,\qquad
+  f_l(x)=\phi_l(x)\T\beta_l+\rho_{l-1}\,f_{l-1}(x)\ \ (l=2,\dots,L),\qquad
+  y_l=f_l(x)+\varepsilon_l,\ \ \varepsilon_l\sim\N(0,\sigma_l^2)
 \]
 \vspace{-10pt}
 \begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
-\hd{Random Fourier features (per level)}
+\begin{column}{0.47\textwidth}
+\hd{Structure}
 \begin{itemize}
-  \item $\phi(x)=m^{-1/2}\,[\cos\Omega x,\ \sin\Omega x]\in\mathbb R^{2m}$
-  \item Rows $\omega_k\sim\N(0,\operatorname{diag}\ell^{-2})$ (scrambled Sobol)
-  \item $\mathbb E[\phi(x)\T\phi(x')]=\exp\!\big(-\tfrac12\sum_j(x_j-x'_j)^2/\ell_j^2\big)$
-  \item $m=\max(m(N),300)$ $\Rightarrow$ $p=2m\ge600>N$
+  \item $\phi_l\in\mathbb R^{2m_l}$: RFF of a Gaussian ARD kernel ($\eta_l$)
+  \item $\psi_l=[\phi_l,\,f_{l-1}]$,\ \ $\gamma_l=(\beta_l,\rho_{l-1})$:\ \ $f_l=\psi_l\T\gamma_l$
+  \item $\Psi_l$: design at $X_l$ ($n_l\times p_l$), $\D_l=(X_l,y_l)$
+  \item Inputs need not be nested across levels
 \end{itemize}
-\hd{Conjugate posterior (per level)}
+\hd{Weights and noise (conjugate NIG, per level)}
 \begin{itemize}
-  \item Design $\Psi$, prior precision $P$
-  \item $K=\Psi\T\Psi+P$,\ \ $\gamma=K^{-1}\Psi\T y$
-  \item $\sigma^2\mid y\sim\IG(a+\tfrac N2,\tfrac Q2)$,\ \ $w\mid\sigma^2,y\sim\N(\gamma,\sigma^2K^{-1})$
-  \item Predictive: Student-$t$ with $\nu=N+2a$ dof
+  \item $\gamma_l\mid\sigma_l^2\sim\N(0,\sigma_l^2\Sigma_l)$,\ \ $\Sigma_l=\operatorname{diag}(\lambda_l^{-1}I,\ \tau)$
+  \item $\Sigma_1=\lambda_1^{-1}I$;\ \ $\tau=10^5$: nearly flat prior on $\rho_{l-1}$
+  \item $\sigma_l^2\sim\IG(a,b)$,\ \ $a=b=10^{-6}$ (vague)
+  \item $\lambda_l$: noise-to-signal ratio, $\Var[\phi_l\T\beta_l\mid\sigma_l^2]=\sigma_l^2/\lambda_l$
 \end{itemize}
 \end{column}
-\begin{column}{0.47\textwidth}
-\hd{Coupling the levels}
+\begin{column}{0.5\textwidth}
+\hd{Hyperpriors}
 \begin{itemize}
-  \item Fit level 0, then level 1 on $[\phi_1(x),\,f_0(x)]$
-  \item $S=500$ coupled draws: $f_0^{(s)}$, then $f_1\mid f_0^{(s)}$
-  \item $p(f_T(x)\mid\mathcal D)=\frac1S\sum_s t_\nu\big(\mu_s(x),\,v_s(x)\big)$
-  \item Variance: $\Var_s\mu_s$ (from $f_0$) $+$ $\bar v$ $+$ noise
-  \item Low-fidelity inputs need not be nested
+  \item $\ell_{l,j}=(2\eta_{l,j})^{-1/2}\sim\GammaD(3,6)$, $x\in[0,1]^d$
+  \item Mode $1/3$, mean $1/2$ (BoTorch's MF GP prior)
+  \item $\lambda_l$: no prior, $\log_{10}\lambda_l\in(-8,0)$
+  \item Why: ML at small $n_l$ switches inputs off: overconfident
 \end{itemize}
-\hd{In this experiment}
+\hd{Conjugate posterior (level $l$)}
 \begin{itemize}
-  \item $x\in[0,1]^7$ (LCBench hyperparameters)
-  \item Level 0: epoch 5;\ \ level 1 $=T$: epoch 51
-  \item $y=\log(\text{val.\ balanced error})$, centred
-  \item Linear link: chosen in the surrogate test (P2)
+  \item $\Gamma_{l-1}=(\gamma_1,\dots,\gamma_{l-1})$: lower-level weights
+  \item $K_l=\Psi_l\T\Psi_l+\Sigma_l^{-1}$,\ \ $M_l=I+\Psi_l\Sigma_l\Psi_l\T$
+  \item $\gamma_l\mid\sigma_l^2,\D_l,\Gamma_{l-1}\sim\N(\hat\gamma_l,\sigma_l^2K_l^{-1})$,\ \ $\hat\gamma_l=K_l^{-1}\Psi_l\T y_l$
+  \item $\sigma_l^2\mid\D_l,\Gamma_{l-1}\sim\IG\big(\tfrac{n_l}2+a,\tfrac{Q_l}2\big)$,\ \ $Q_l=y_l\T M_l^{-1}y_l+2b$
 \end{itemize}
 \end{column}
 \end{columns}
 \end{frame}
 
 % =====================================================================
-\begin{frame}{Priors}
+\begin{frame}{Linear MF-RFF model ($L$ levels): tuning and predictive}
 \small\tightlists
 \begin{columns}[T,onlytextwidth]
-\begin{column}{0.47\textwidth}
-\hd{Weights and noise (conjugate NIG)}
-\begin{itemize}
-  \item $w\mid\sigma_0^2\sim\N(0,\sigma_0^2\lambda_0^{-1}I)$
-  \item $\beta\mid\sigma_1^2\sim\N(0,\sigma_1^2\lambda_1^{-1}I)$
-  \item $\rho\mid\sigma_1^2\sim\N(0,\tau\sigma_1^2)$,\ \ $\tau=10^5$ (nearly flat)
-  \item $\sigma_l^2\sim\IG(a,b)$,\ \ $a=b=10^{-6}$ (vague)
-  \item Zero prior mean; posterior in closed form
-\end{itemize}
-\hd{Hyperparameters}
-\begin{itemize}
-  \item Length-scales $\ell_j=(2\eta_j)^{-1/2}$, $j=1,\dots,7$
-  \item $\ell_j\sim\GammaD(3,6)$: mode $1/3$, mean $1/2$
-  \item Same prior as BoTorch's MF GP
-  \item $\lambda_l$: noise-to-signal ratio, $\Var[f\mid\sigma^2]=\sigma^2/\lambda_l$
-  \item $\lambda_l$: no prior, $\log_{10}\lambda_l\in(-8,0)$
-\end{itemize}
-\end{column}
 \begin{column}{0.5\textwidth}
 \hd{Tuning: MAP, level by level}
 \vspace{-8pt}
 \[
-  (\hat\eta_l,\hat\lambda_l)=\argmin_{\eta,\lambda}\ \NLML_l(\eta,\lambda)-\sum_j\log p(\ell_j)
+  (\hat\eta_l,\hat\lambda_l)=\argmin_{\eta,\lambda}\ -\log p(y_l\mid\eta,\lambda)-\sum_j\log p(\ell_{l,j})
 \]
 \vspace{-12pt}
 \begin{itemize}
-  \item NLML of the NIG model, in closed form
-  \item Multistart L-BFGS-B (5 restarts), exact gradients
+  \item Closed-form marginal likelihood; $f_{l-1}$ at its mean
+  \item LHS screen, L-BFGS-B (5 restarts), exact gradients
   \item Prior density in $\ell$, no Jacobian (as GPyTorch)
-  \item Not penalised: $\lambda$, $\rho$
 \end{itemize}
-\hd{Why this prior (surrogate test, P2)}
+\hd{Sizes}
 \begin{itemize}
-  \item ML at small $N$ switched inputs off: overconfident
-  \item Gamma$(3,6)$ + $m\ge300$, linear link:
-  \item 90\% coverage 0.88 (MF GP: 0.86)
-  \item Regret ties the MF GP
+  \item $m_l=\max(m(n_l),300)$ frequencies $\Rightarrow$ $p_l>n_l$ (dual form)
+  \item $S=500$ trajectories
+  \item Everything refit from scratch at each BO iteration
+\end{itemize}
+\end{column}
+\begin{column}{0.47\textwidth}
+\hd{Sequential (cut) inference}
+\begin{itemize}
+  \item Fit levels $1,\dots,L$ in turn; no update downwards
+  \item $S$ draws: $\gamma_1\s$, then $\gamma_l\s\mid f_{l-1}\s$, $s=1,\dots,S$
+  \item Coupled: joint samples of $(f_1,\dots,f_L)$
+\end{itemize}
+\hd{Target predictive}
+\begin{itemize}
+  \item Given $s$: $f_L(x)\sim t_\nu\big(\mu\s,\,Q\s h\s/\nu\big)$,\ \ $\nu=n_L+2a$
+  \item Leverage $h\s={\psi_L\s}\T(K_L\s)^{-1}\psi_L\s$
+  \item Predictive: equal-weight mixture over $s$
+  \item $\Var f_L\approx\frac1S\sum_s c\s h\s+\Var_s\mu\s$,\ \ $c\s=\frac{Q\s}{\nu-2}$
+  \item Own weights $+$ propagated from lower levels
 \end{itemize}
 \end{column}
 \end{columns}
@@ -134,45 +146,46 @@
 \small\tightlists
 \vspace{-4pt}
 \[
-  (x,l)^\star=\argmax_{x\in\text{pool},\ l}\ \Big[\log\EI_T(x)+\log\alpha_1(x,l)+\log\alpha_2(x,l)-\log c_l\Big]
+  (x,l)^\star=\argmax_{x,\ l\le L}\ \Big[\log\EI_L(x)+\log\alpha_1(x,l)+\log\alpha_2(x,l)-\log c_l\Big]
 \]
 \vspace{-8pt}
 \begin{columns}[T,onlytextwidth]
 \begin{column}{0.52\textwidth}
 \hd{Target EI under the mixture predictive}
 \begin{itemize}
-  \item $\EI_T(x)=\frac1S\sum_s\mathbb E_s\big[(y^\star-f_T(x))^+\big]$
-  \item Student-$t$ term, $z=(y^\star-\mu_s)/s_s$:
+  \item $\EI_L(x)=\frac1S\sum_s\mathbb E_s\big[(y^\star-f_L(x))^+\big]$ (minimization)
+  \item Student-$t$ term, $z=(y^\star-\mu\s)/r\s$:
 \end{itemize}
 \[
-  \EI_s=s_s\Big[z\,T_\nu(z)+\tfrac{\nu+z^2}{\nu-1}\,t_\nu(z)\Big]
+  \EI_s=r\s\Big[z\,T_\nu(z)+\tfrac{\nu+z^2}{\nu-1}\,t_\nu(z)\Big],\quad (r\s)^2=\frac{Q\s h\s}{\nu}
 \]
 \vspace{-10pt}
 \begin{itemize}
-  \item $\log\EI_T=\LSE_s\log\EI_s-\log S$ (stable)
+  \item Stable log EI (Ament et al., 2023), $\LSE$ over $s$
   \item Gaussian terms: EI 55\% too low (median, $\nu=8$)
 \end{itemize}
 \hd{Incumbent (Huang et al., 2006)}
 \begin{itemize}
-  \item $x^{\star\star}=\argmin_{x\in X_T}\ \mu_T(x)+\sigma_T(x)$,\ \ $y^\star=\mu_T(x^{\star\star})$
-  \item Robust to noise: never the best observed $y$
+  \item $x^{\star\star}=\argmin_{x\in X_L}\ \mu_L(x)+\sigma_L(x)$,\ \ $y^\star=\mu_L(x^{\star\star})$
+  \item Never the best observed $y$: robust to noise
 \end{itemize}
 \end{column}
 \begin{column}{0.45\textwidth}
 \hd{Fidelity factors (from the coupled draws)}
 \begin{itemize}
-  \item $\alpha_1=|\Corr(f_T(x),f_l(x))|$,\ \ $=1$ at $l=T$
-  \item $\alpha_2=1-\bar\sigma_l\big/\sqrt{\Var f_l(x)+\bar\sigma_l^2}$
-  \item $\alpha_1$: how informative level $l$ is about $f_T$
-  \item $\alpha_2$: discounts noise-dominated levels
-  \item $c_l\in\{5,51\}$ epochs: cost of the run
+  \item $\alpha_1=|\Corr_s(f_L\s(x),f_l\s(x))|$,\ \ $=1$ at $l=L$
+  \item $\alpha_2=1-\bar\sigma_l\big/\sqrt{\Var_s f_l\s(x)+\bar\sigma_l^2}$
+  \item $\alpha_1$: how informative level $l$ is about $f_L$ at $x$
+  \item $\alpha_2$: noise discount; $\bar\sigma_l^2=$ mean $\sigma_l^2$ draw
+  \item $c_l$: cost of one run at level $l$
 \end{itemize}
-\hd{Scoring}
+\hd{Maximization over $x$}
 \begin{itemize}
-  \item Exact on every allowed (config, level) pair
-  \item One model pass, no gradients: 0.24\,s
-  \item Log scale: no underflow far from $y^\star$
-  \item Ties go to the lower level
+  \item Pool: Sobol $+$ perturbations of $x^{\star\star}$, $x_{\text{rec}}$
+  \item One model pass, shared by all levels
+  \item L-BFGS-B, separated starts, exact gradients
+  \item Integers: snap, rescore neighbours
+  \item Level ties: the lower level wins
 \end{itemize}
 \end{column}
 \end{columns}
@@ -185,80 +198,43 @@
 \begin{column}{0.55\textwidth}
 \hd{Steps}
 \begin{enumerate}
-  \item Transform all observed errors: $y\mapsto\log y$ (cap at 1)
-  \item Refit MF-RFF from scratch: MAP, then $S=500$ draws
-  \item Incumbent $y^\star=\mu_T(x^{\star\star})$
-  \item Candidates: affordable pairs above each config's highest observed level
-  \item Score MF-LogEI on all candidates; take the argmax
-  \item Look up the stored curve; record new levels; pay $c_l$
-  \item Recommend $x_{\text{rec}}=\argmin\mu_T$ over configs seen at epoch 51
+  \item Transform outputs: one shared log over all levels
+  \item Refit MF-RFF: MAP level by level, then $S$ coupled draws
+  \item Incumbent $y^\star=\mu_L(x^{\star\star})$
+  \item Affordable levels: $c_l\le$ remaining budget
+  \item Each affordable $l$: maximize $\log\EI_L+\log\alpha_1+\log\alpha_2$ over $x$
+  \item Pick $(x,l)$ with the largest score $-\log c_l$
+  \item Evaluate $y_l(x)$, pay $c_l$, add to $\D_l$
+  \item Recommend $x_{\text{rec}}=\argmin\mu_L$ over evaluated target points
 \end{enumerate}
 \vspace{4pt}
-Regret $=$ val.\ error of $x_{\text{rec}}$ $-$ best in the pool
+Regret $=f_L(x_{\text{rec}})-f_L^\star$
 \end{column}
 \begin{column}{0.42\textwidth}
-\hd{Prefix fidelity (epochs)}
+\hd{Fidelities}
 \begin{itemize}
-  \item Level 0: error at epoch 5, cost 5
-  \item Level 1: epochs 5 and 51, one run, cost 51
-  \item Promotion restarts training: cost 51
-  \item No (config, level) pair evaluated twice
+  \item Each level is a separate run, cost $c_l$
+  \item Noisy, non-nested data at every level
+  \item Low fidelity used only if it pays per unit cost
 \end{itemize}
 \hd{Loop}
 \begin{itemize}
-  \item Start: 8 full + 32 at epoch 5 (568 epochs)
-  \item Repeat until no level fits: 1530 epochs
-  \item Failed fit: random cheapest candidate
-  \item BO overhead not charged
+  \item Initial design at all levels, charged
+  \item Repeat until no level is affordable
+  \item Failed fit: random point at the cheapest level
+  \item Budget counts evaluation cost only
+\end{itemize}
+\hd{Ablation}
+\begin{itemize}
+  \item $L=1$ LogEI: same loop, target data only
 \end{itemize}
 \end{column}
 \end{columns}
 \end{frame}
 
 % =====================================================================
-\begin{frame}{Baselines}
-\small\tightlists
-\centering
-{\footnotesize\setlength{\tabcolsep}{5pt}
-\begin{tabular}{@{}lllll@{}}
-\toprule
-Arm & Proposals & Epochs & Initial design & Recommends\\
-\midrule
-\textbf{MF-RFF MF-LogEI} & linear MF-RFF + MF-LogEI & 5, 51 & 8 full + 32 at 5 & in-sample $\argmin\mu_T$\\
-GP LogEI & BoTorch \texttt{SingleTaskGP} + qLogNEI & 51 & 11 full & in-sample best mean\\
-MF-RFF $L=1$ & MF-RFF, one level + LogEI & 51 & 11 full & in-sample $\argmin\mu_T$\\
-Random search & uniform over unseen configs & 51 & 11 full & best observed\\
-Hyperband-2 & random + successive halving, $\eta=3$ & 5, 51 & none & best observed\\
-Hyperband-4 & random + successive halving, $\eta=3$ & 2, 6, 17, 51 & none & best observed\\
-BOHB & Hyperband + KDE proposals & 2, 6, 17, 51 & none & best observed\\
-DEHB & Hyperband + differential evolution & 2, 6, 17, 51 & none & best observed\\
-\bottomrule
-\end{tabular}\par}
-\vspace{6pt}
-
-\raggedright
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
-\hd{Common rules}
-\begin{itemize}
-  \item Same 2000-config pool and 1530-epoch budget
-  \item Initial design charged, shared in a replicate
-  \item BOHB: hpbandster's KDE, reimplemented
-  \item DEHB: the \texttt{dehb} package
-  \item BOHB, DEHB: nearest unseen pool config
-\end{itemize}
-\end{column}
-\begin{column}{0.47\textwidth}
-\hd{What each comparison tests}
-\begin{itemize}
-  \item GP LogEI: MF vs single fidelity (the gate)
-  \item MF-RFF $L=1$: value of epoch 5
-  \item Hyperband, BOHB, DEHB: standard MF HPO
-  \item Random search: sanity floor
-\end{itemize}
-\end{column}
-\end{columns}
-\end{frame}
+\partslide{Part II: test on LCBench}
+          {Replayed hyperparameter optimization on stored learning curves, $L=2$}
 
 % =====================================================================
 \begin{frame}{LCBench (Zimmer, Lindauer and Hutter, 2021)}
@@ -271,7 +247,7 @@ DEHB & Hyperband + differential evolution & 2, 6, 17, 51 & none & best observed\
   \item 690--581\,012 rows, 4--1636 features, 2--355 classes
   \item The same 2000 random MLP configs on each
   \item Auto-PyTorch MLPs, SGD, cosine annealing
-  \item One run (one seed) per config
+  \item One run (one seed) per config, 51 epochs
   \item Per epoch: val/test balanced accuracy, time
 \end{itemize}
 \vspace{5pt}
@@ -291,22 +267,114 @@ max dropout & 0--1 & linear\\
 \end{tabular}\par}
 \end{column}
 \begin{column}{0.47\textwidth}
-\hd{How we use it: replay}
+\hd{Is epoch 5 a useful fidelity? (P1)}
 \begin{itemize}
+  \item Median Spearman(epoch 5, epoch 51): 0.87
+  \item On the best 10\% of configs: 0.35
+  \item Groups (best-10\% Spearman $\ge0.3$): informative 18, uninformative 17
+  \item Median recorded time for 51 epochs: 126\,s
+\end{itemize}
+\hd{Surrogate test before BO (P2)}
+\begin{itemize}
+  \item Fits on random BO-shaped subsets, scored on held-out configs
+  \item Fixed the settings: linear link, Gamma prior, $m\ge300$
+  \item 90\% coverage 0.88 (MF GP: 0.86)
+  \item Regret ties the MF GP
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Replay protocol}
+\small\tightlists
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.5\textwidth}
+\hd{The BO problem}
+\begin{itemize}
+  \item $x\in[0,1]^7$: the hyperparameters, scaled
   \item Objective: val.\ balanced error at epoch 51
-  \item Test error of the recommendation reported
-  \item Arms pick among the 2000 configs in $[0,1]^7$
+  \item Output transform: log, capped at 1
+  \item Level 1: epoch 5, $c_1=5$;\ \ level 2: epoch 51, $c_2=51$
   \item Evaluation $=$ table lookup; cost in epochs
   \item One seed per config: no noise added
-  \item Levels: epochs 5 and 51 (cost ratio $\approx10$)
-  \item Median Spearman(5, 51): 0.87; top 10\%: 0.35
-  \item Budget: 30 full trainings $=1530$ epochs
+\end{itemize}
+\hd{Prefix fidelity}
+\begin{itemize}
+  \item A full run also records epoch 5 (cost 51)
+  \item Promotion from epoch 5 restarts training: cost 51
+  \item No (config, level) pair evaluated twice
+\end{itemize}
+\hd{Pool mode}
+\begin{itemize}
+  \item Candidates: the 2000 configs, levels above each one's highest observed level
+  \item Scored exactly, no gradients: 0.24\,s per pass
+\end{itemize}
+\end{column}
+\begin{column}{0.47\textwidth}
+\hd{Budget and design}
+\begin{itemize}
+  \item Budget: 30 full runs $=1530$ epochs
+  \item Initial design: 8 full $+$ 32 at epoch 5 (568 epochs)
+  \item Target-only arms: 11 full runs
+  \item Initial design charged, shared in a replicate
+\end{itemize}
+\hd{Metrics}
+\begin{itemize}
+  \item Regret $=$ val.\ error of $x_{\text{rec}}$ $-$ best in the pool
+  \item Test error of $x_{\text{rec}}$ also reported
 \end{itemize}
 \hd{Analysis}
 \begin{itemize}
-  \item Groups: epoch 5 informative (18) / not (17)
-  \item 10--20 paired replicates per dataset
-  \item Wilcoxon over datasets at half and full budget
+  \item 35 datasets $\times$ 10 paired replicates
+  \item Regret at half and full budget: median over datasets of the mean over replicates
+  \item Also per group (informative / uninformative)
+  \item Gate: MF-RFF beats GP LogEI, one-sided paired Wilcoxon over datasets (Holm)
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Baselines on LCBench}
+\small\tightlists
+\centering
+{\footnotesize\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Arm & Proposals & Epochs & Initial design & Recommends\\
+\midrule
+\textbf{MF-RFF MF-LogEI} & linear MF-RFF + MF-LogEI & 5, 51 & 8 full + 32 at 5 & in-sample $\argmin\mu_L$\\
+GP LogEI & BoTorch \texttt{SingleTaskGP} + qLogNEI & 51 & 11 full & in-sample best mean\\
+MF-RFF $L=1$ & MF-RFF, one level + LogEI & 51 & 11 full & in-sample $\argmin\mu_L$\\
+Random search & uniform over unseen configs & 51 & 11 full & best observed\\
+Hyperband-2 & random + successive halving, $\eta=3$ & 5, 51 & none & best observed\\
+Hyperband-4 & random + successive halving, $\eta=3$ & 2, 6, 17, 51 & none & best observed\\
+BOHB & Hyperband + KDE proposals & 2, 6, 17, 51 & none & best observed\\
+DEHB & Hyperband + differential evolution & 2, 6, 17, 51 & none & best observed\\
+\bottomrule
+\end{tabular}\par}
+\vspace{6pt}
+
+\raggedright
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.5\textwidth}
+\hd{Common rules}
+\begin{itemize}
+  \item Same 2000-config pool and 1530-epoch budget
+  \item Same prefix-fidelity accounting for every arm
+  \item BOHB: hpbandster's KDE, reimplemented
+  \item DEHB: the \texttt{dehb} package
+  \item BOHB, DEHB: nearest unseen pool config
+\end{itemize}
+\end{column}
+\begin{column}{0.47\textwidth}
+\hd{What each comparison tests}
+\begin{itemize}
+  \item GP LogEI: MF vs single fidelity (the gate)
+  \item MF-RFF $L=1$: value of epoch 5
+  \item Hyperband, BOHB, DEHB: standard MF HPO
+  \item Random search: sanity floor
 \end{itemize}
 \end{column}
 \end{columns}
