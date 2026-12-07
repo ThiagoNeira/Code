@@ -22,7 +22,7 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
 **Goal:** MF-RFF as the surrogate in multi-fidelity BO for HPO of real models (LLMs, CNNs, GNNs), tested on live training. No more synthetic or PD1 studies. **First, stage P tests the model on public learning curves (LCBench). Live training (stages A–D) is postponed until stage P's gate.**
 
 **Why, from the studies so far:**
-- Before P4, no setting had shown a significant multi-fidelity gain over single-fidelity BO at equal cost (P4 found one on LCBench's informative datasets but did not pass its gate; see **P4 result**). Perdikaris is promising (nl MF-LogEI median regret 0.0021 vs 0.0185 for L=1 LogEI, but p = 0.26 over 20 replicates); on Branin every MF method is slightly worse than L=1; Hartmann-6 has one replicate. So a single-fidelity arm stays in every comparison: it is the control for the project's central claim.
+- Before P4, no setting had shown a significant multi-fidelity gain over single-fidelity BO at equal cost (P4 found one on LCBench's informative datasets but did not pass its gate, and neither did P5's α₁² rule (20/35, one-sided p 0.068); see **P4 result** and **P5 result**). Perdikaris is promising (nl MF-LogEI median regret 0.0021 vs 0.0185 for L=1 LogEI, but p = 0.26 over 20 replicates); on Branin every MF method is slightly worse than L=1; Hartmann-6 has one replicate. So a single-fidelity arm stays in every comparison: it is the control for the project's central claim.
 - PD1 could not separate any method, random search included: f* is an isolated spike of the XGBoost surrogates (none of 65,536 Sobol points within 0.01 of it), and random search's simulated best-of-30 regret matches every method's.
 - At 10% of the epochs, PD1's low fidelity ranks the good configurations poorly (Spearman 0.10–0.31 on the target's best 10%, all four tasks); at ~33% it reaches 0.60–0.67 on lm1b and wmt, while imagenet stays near 0 up to 50%. The surrogates are fit to real learning curves, so fidelities for live training are chosen by measurement (B1).
 - cifar100's surrogate returns identical values for every epoch from 1 to 66.
@@ -31,7 +31,7 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
 
 **MF-LogEI** here means the current `mf_logei` criterion (log augmented EI with α₁ and α₂).
 
-**Order:** stage P (P1, P2 and P3 → P4 → gate, not passed → P5 → its gate) → postponed live training: stage A → stage B data collection and B1 → B2 and B3, then the gate → C2 → stage D. C1 is done in P3. (Roadmap stages are letters, so they do not clash with `bo_test.py`'s numbered phases.)
+**Order:** stage P (P1, P2 and P3 → P4 → gate, not passed → P5 → its gate, not passed → P6, held-out confirmation on TaskSet) → postponed live training: stage A → stage B data collection and B1 → B2 and B3, then the gate → C2 → stage D. C1 is done in P3. (Roadmap stages are letters, so they do not clash with `bo_test.py`'s numbered phases.)
 
 **Stage P: replay on public learning curves (LCBench), the current stage**
 - **Data.** LCBench (Zimmer, Lindauer and Hutter, 2021) covers 35 OpenML tabular datasets. On each, 2000 random MLP configurations (Auto-PyTorch) were each trained once for 50 epochs. Every epoch has validation and test metrics plus run time.
@@ -250,7 +250,7 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
   - **Reading the p-values:** the gate's p-values are one-sided and Holm-corrected. All others are two-sided and uncorrected. The pairwise tables behind the ranks are 45 pairs × 2 budget points × 3 groups = 270 tests, about 13 of which would give p < 0.05 by chance alone, so single results near 0.05 are weak. The informative group was fixed in P1 before any BO run, but the gate was not defined on it: its p-values are leads to confirm, not a second gate.
   - Everything beyond `--summary`'s output (effect sizes, ranks, correlations with ρ_top, budget split, best-observed recommendations, the switch) came from post hoc scripts that are not in the repo.
   - **Next:** live training waits, per the gate. The "fix the criterion or the fidelity" branch applies: P5 below.
-- **P5, the stage P rerun: an adaptive level choice (decided 6 Dec 2026; code done). Planned with L = 3; after the dev run (end of this section) P5 is `rff_ad2` alone (L = 2 + α₁²), decided 6 Dec 2026.**
+- **P5, the stage P rerun: an adaptive level choice (decided 6 Dec 2026). Planned with L = 3; after the dev run (end of this section) P5 is `rff_ad2` alone (L = 2 + α₁²), decided 6 Dec 2026. Run 6–7 Dec 2026; its gate is not passed (see P5 result).**
   - **Phase 0, why the level choice does not adapt** (8 P4 rff_mf_ei jobs rerun on the second computer, adult, MiniBooNE, credit-g and jasmine × replicates 0–1; every decision identical to the cluster's). In pool mode the epoch-5 score minus the epoch-51 score is [log EI_T(best epoch-5 candidate) − log EI_T(best epoch-51 candidate)] + log α₁ + [log α₂(5) − log α₂(51)] + log(51/5). Medians over the decisions where both levels were allowed:
 
     | Group | decisions | epoch-5 share | α₁ at the chosen epoch-5 candidate | Δ log EI | log α₁ | Δ log α₂ | cost | total |
@@ -295,6 +295,66 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
     - Cause: augmented EI scores every level with the same EI_T(x), so for one x epoch 17 beats epoch 51 whenever α₁^p α₂(17) / α₂(51) > 17/51. Epoch 17 is well correlated with epoch 51 (α₁ near 1), so α₁² barely penalizes it, and nothing in the score says that only a full run makes x recommendable.
     - rff_ad2 behaves as intended: fewer epoch-5 decisions on credit-g (19 vs 59), more full runs.
     - Time: the L = 3 arms take about 3–4× rff_mf_ei (P4's slowest rff_mf_ei run took 1401 s on the cluster), so the three arms in one 2-hour task would not fit on the largest datasets.
+- **P5 result (7 Dec 2026, `Data/lcbench/bo/main/*_rff_ad2.json`): the gate is not passed.**
+  - **Run:** 350 tasks on Unity, all completed, no failures; copied to the laptop as `p5_ad2.zip` and unpacked next to P4's 3500 JSONs. The cluster's `--summary` is in `Python/p5_summary.txt`; a local `--summary` on the laptop reproduces it line for line. On P4's slowest job (bank-marketing r5) rff_ad2 took 355 s against rff_mf_ei's 524 s on the laptop (fewer epoch-5 decisions).
+  - **Gate:**
+    - rff_ad2 is better than gp_ei on 20/35 datasets, one-sided p 0.068. The Hodges–Lehmann shift of rff_ad2 − gp_ei is −0.0005, against median regrets of 0.0028 and 0.0045.
+    - Without the development datasets: 18/31, p 0.063 (sensitivity check, not part of the rule).
+    - P4's rff_mf_ei: 19/35, p 0.22. Only 5 datasets changed sign against gp_ei: bank-marketing, jasmine and nomao became wins, airlines and blood-transfusion-service-center losses. The lower p comes from the sizes of the differences, not from more wins.
+  - **The level choice adapts, partly** (medians over datasets; full runs and epochs after the initial design):
+
+    | | P4 rff_mf_ei (α₁) | P5 rff_ad2 (α₁²) |
+    |---|---|---|
+    | epoch-5 share of decisions, informative / uninformative | 0.86 / 0.86 | 0.78 / 0.69 |
+    | range over the 35 datasets | 0.71–0.96 | 0.43–0.91 |
+    | Spearman of the share with ρ_top(e = 5) | +0.15 (p 0.39) | +0.34 (p 0.04) |
+    | epochs spent at epoch 5 | 374 | 246 |
+    | full runs | 11.5 | 14.0 |
+
+  - **rff_ad2 against the other arms at the budget** (better on k datasets; two-sided p, except the gate's one-sided p above):
+
+    | Comparison | All | Informative | Uninformative |
+    |---|---|---|---|
+    | rff_ad2 vs gp_ei | 20/35, p 0.14 | 14/18, p 0.002 | 6/17, p 0.68 |
+    | rff_ad2 vs rff_mf_ei | 20/35, p 0.25 | 7/18, p 0.57 | 13/17, p 0.040 |
+    | rff_ad2 vs rff_l1 | 25/35, p 0.005 | 17/18, p < 0.001 | 8/17, p 0.64 |
+    | rff_ad2 vs rff_mfkg | 23/35, p 0.006 | 12/18, p 0.006 | 11/17, p 0.33 |
+    | rff_ad2 vs bohb | 25/35, p < 0.001 | 15/18, p < 0.001 | 10/17, p 0.10 |
+
+    - Informative group: α₁² kept P4's gain. rff_mf_ei and rff_ad2 are the two best arms there (mean rank 2.3 and 2.6 of 11; gp_ei 4.1).
+    - Uninformative group: α₁² cut P4's loss (13/17 against rff_mf_ei) but rff_ad2 still trails gp_ei slightly (shift +0.0004). There it ties its own single-fidelity version (rff_l1, 8/17), which ties gp_ei (8/17): with an uninformative fidelity, MF-RFF falls back to a single-fidelity surrogate slightly weaker than the GP.
+    - All datasets: rff_ad2 has the best mean rank of the 11 arms at the budget (3.5; gp_ei 3.8, rff_mf_ei 4.1, rff_mfkg 4.5, rff_l1 4.7). It recommends the pool's best configuration in 122/350 runs (rff_mf_ei 113, gp_ei 87, BOHB 43).
+    - Earlier progress: at half budget rff_ad2 beats rff_mf_ei on 28/35 (p < 0.001), and its median regret over datasets falls below gp_ei's from about 720 epochs (rff_mf_ei: about 1350). At half budget BOHB is still the best arm (rank 3.1; rff_ad2 5.0 over all datasets, 3.5 and second on the informative ones), and rff_ad2 ties it there (12/35, p 0.39).
+    - The gain still tracks the fidelity: over the 35 datasets, log(regret of rff_ad2 / rff_l1) correlates with ρ_top(e = 5) at Spearman −0.78; against gp_ei −0.40 (p 0.016).
+    - Hypothetical switch: rff_ad2 on the informative datasets and rff_l1 on the others is better than gp_ei on 22/35 (one-sided p 0.047). It uses the oracle grouping, so it is not a method.
+  - **Reading:**
+    - Two gates fixed before their runs have failed, so live training still waits. p 0.068 is above the pre-set 0.05; it is not rounded to a pass.
+    - The informative-group gain repeated (14/18 against gp_ei in both P4 and P5), but on the same datasets and initial designs, so it is not an independent replication.
+    - The informative/uninformative groups come from all 2000 full curves, which a real HPO run never has. "Use MF only where the fidelity is informative" is therefore not a usable rule unless the method detects it during the run. α₁² is the method's own attempt and gets partway: on the uninformative datasets 69% of its decisions still go to epoch 5.
+    - Further changes to the level choice tested on these 35 datasets would make a later pass less credible.
+  - The numbers beyond `--summary`'s output (shares, effect sizes, ranks, correlations, sign changes, the switch) came from a post hoc script that is not in the repo.
+  - **Next (proposed 7 Dec 2026, not decided):**
+    1. Confirmation on a held-out benchmark with public learning curves (e.g. TaskSet): arm (rff_ad2) and gate fixed in advance, run once. Recommended.
+    2. Accept the current state as the result: MF-RFF helps where the low fidelity is informative, roughly ties elsewhere, has the best mean rank, and has no significant overall win. Live training stays on hold, or the plan changes with that caveat recorded.
+    3. Another level-choice change on LCBench, only together with 1.
+  - **Decided 7 Dec 2026: option 1, P6 below.**
+- **P6, held-out confirmation on TaskSet (protocol decided 7 Dec 2026, before any task screening or BO run; run once, nothing changed after seeing results).**
+  - **Data.** TaskSet (Metz et al. 2020): 1,000 Adam8p configurations per task (the same configurations on every task; 8 continuous hyperparameters: learning rate, β₁, β₂, ε, L1, L2, linear and exponential decay), each trained for 10,000 steps with 5 seeds. Losses on 4 splits (train, valid1, valid2, test) every 200 steps: 51 points, steps 0–10,000. Public bucket `gresearch`, one file per task and optimizer family: `task_set_data/<task>/adam8p_wide_grid_1k_10000_replica5.npz` (`ys` (1000, 5, 51, 4), `xs`, `optimizers`); hyperparameters from the google-research repo (`task_set/optimizers/configs/adam8p_wide_grid.json`). A step is one optimizer update, not an epoch; the step count is fixed per run, so a fidelity is a prefix of the same run (its learning-rate decay depends on the step).
+  - **Unit cube.** log10 of learning rate, 1 − β₁, 1 − β₂, ε, L1, L2 and the two decays, each scaled to [0, 1] by its min and max over the 1,000 configurations.
+  - **Tasks.**
+    - Families: `mlp`, `conv_pooling`, `conv_fc`, `char_rnn_language_model`, `word_rnn_language_model`, `rnn_text_classification` (classifiers and language models: closest to the live-training goal, losses always positive). Hand-designed tasks excluded.
+    - Order: the family tasks in the bucket, sorted by name, then shuffled with `numpy.random.default_rng(0)`. `conv_fc_family_seed0` is excluded: it was opened to check the data format.
+    - Eligibility, on seed 0: (1) every finite valid1 and test loss is positive; (2) at least 5% of the configurations (50 of 1,000) end (step 10,000) with a valid1 loss below 0.9 × the initial loss (the median valid1 loss at step 0; NaN, inf and values above it count as not improving). Below 5%, finding a good configuration is mostly luck (random search with 30 full runs finds one of 10 good configurations in 26% of runs, one of 50 in 79%).
+    - The first 100 eligible tasks in that order are the study's tasks (all eligible tasks if fewer). The rule uses only the stored curves, never BO results.
+  - **Objective.** Valid1 loss at step 10,000 of seed 0 (one stored run per configuration, as in LCBench); test loss of seed 0 as the test metric. NaN, inf and values above the initial loss are replaced by the initial loss (per split), which is observable since every run starts there. Output transform: log, capped at the initial loss.
+  - **Fidelity and budget.** Levels at steps 1,000 and 10,000 (curve indices 5 and 50; cost ratio 1/10, fixed without looking at the data). Budget 30 full runs (300,000 steps). Initial design as in P5: 8 full + 32 at step 1,000, 11 full for the target-only arms, shared per replicate. Promotions restart at full cost. 10 replicates per task.
+  - **Arms.** `rff_ad2` (primary; as in P5), `gp_ei` (reference), and, reported but not gated: `rff_l1`, `rff_mf_ei`, `bohb` (rungs at curve indices {2, 6, 17, 50}), `random`.
+  - **Regret.** Log regret per task: log(valid1 loss of the in-sample recommendation) − log(the pool's best). It is scale-free, which the Wilcoxon test needs because it compares differences across tasks with different loss scales, and it matches the models' log transform. (The protocol first fixed TaskSet's normalization, (loss − best) / (initial loss − best); changed on 7 Dec 2026 after the screen and before any BO run, see below.)
+  - **Gate.** rff_ad2 has lower final log regret than gp_ei across the tasks: mean over replicates per task, paired one-sided Wilcoxon, α = 0.05, one test, no correction.
+  - **Reported, not gated** (two-sided, uncorrected, leads only): the secondary arms' comparisons; regret at half budget; the regret evaluated on the mean over the 5 seeds of the recommended configuration (normalized by initial − seed-mean best); normalized and unnormalized regret; a P1-style split by fidelity quality (Spearman of valid1 at step 1,000 with step 10,000 among the best 10% of configurations ≥ 0.3: informative), computed from the curves at screening.
+  - **Code:** `harness/taskset.py` (download, conversion, screen), `--bench taskset` in `lcbench_bo.py`, `cluster/p6.sbatch`. Results in `Data/taskset/bo/main/`.
+  - **Screen (7 Dec 2026, `python -m harness.taskset`).** 122 tasks screened, 100 selected; the 22 rejected all failed the 5% rule (shares 0.000–0.044), none the positivity rule. Families of the 100: char RNN LM 27, RNN text classification 17, word RNN LM 16, MLP 16, conv_fc 12, conv_pooling 12. Fidelity groups: informative 80, uninformative 20. `Data/taskset/` (100 task files + `tasks.json`) is 158 MB.
+  - **Issue found at the screen, before any BO run: the normalization degenerates on some tasks.** TaskSet's random initializations can start at enormous losses: initial / best final valid1 loss has median 3.7, but 23 tasks exceed 10 and about 10 exceed 100 (e.g. `conv_fc_family_seed24` 3,818 vs 1.31; `conv_fc_family_seed54` 3.4e7 vs 1.29). There, (initial − best) is huge and every arm's normalized regret is about 0, so those tasks fall to the smallest ranks in the Wilcoxon test whatever the arms do. The runs do not depend on the normalization (each JSON stores the raw regret, `best`, `scale` and `scale_mean`), so the choice can be made before looking at any BO result. **Decided 7 Dec 2026, before any P6 BO result: the gate uses log regret** (Regret above). `--bench taskset --summary` prints the P6 gate on log regret, then normalized, unnormalized and seed-mean regret as secondary blocks.
 
 **Postponed: live training (stages A–D), after stage P's gate**
 
@@ -365,7 +425,9 @@ Phase 5, HPO, continues first with replay on public learning curves (LCBench, st
 | `bo_experiments/lcbench_fidelity.py` | Stage P1: rank correlation of the error after e epochs with the final error, per dataset (all configurations and the best 10%), plus saturation checks → `Data/lcbench/fidelity.json` (with the dataset groups), `plots/lcbench/fidelity.png` |
 | `bo_experiments/lcbench_surrogate.py` | Stage P2: surrogate test with no BO loop. MF-RFF (nl, l) and `SingleTaskMultiFidelityGP` at L = 2 and 3, plus target-only MF-RFF and `SingleTaskGP` at equal cost, fitted on random BO-shaped subsets and scored on held-out configurations (RMSE, Spearman, exploitation regret, NLL, CRPS, 90% coverage) → `Data/lcbench/surrogate.json`. `--variant NAME` refits the MF-RFF models with other settings (`VARIANTS`) on the same subsets → `surrogate_<NAME>.json`; `--compare NAME...` tests them against the GPs and each other |
 | `harness/replay.py` | Stage P3: replay on stored curves. `Curves`, `discrete_kg` (exact pool KG), `run_rff`, `run_rff_mfkg`, `run_gp` ('logei', 'mfkg'), `random_search`, `hyperband`, `bohb`, `dehb` (pool versions of every arm, prefix observations, restart cost for promotions) |
-| `bo_experiments/lcbench_bo.py` | Stages P4 and P5: replayed BO on LCBench (13 arms: P4's 10, P5's `rff_ad2`, and the L = 3 arms `rff_ad3`, `rff_mf3` (not in P5); 35 datasets × replicates), resumable per job, `--pilot`, `--summary` (regret at half and full budget, by dataset group, the low-fidelity share per epoch for L = 3 arms, paired Wilcoxon tests, stage P gate with Holm-corrected one-sided p-values, P5 gate once rff_ad2 results exist) |
+| `bo_experiments/lcbench_bo.py` | Stages P4 and P5: replayed BO on LCBench (13 arms: P4's 10, P5's `rff_ad2`, and the L = 3 arms `rff_ad3`, `rff_mf3` (not in P5); 35 datasets × replicates), resumable per job, `--pilot`, `--summary` (regret at half and full budget, by dataset group, the low-fidelity share per epoch for L = 3 arms, paired Wilcoxon tests, stage P gate with Holm-corrected one-sided p-values, P5 gate once rff_ad2 results exist). `--bench taskset` (P6): the TaskSet tasks via `bench_setup`, budget `BUDGET_TS` = 1500 curve-index units, `TASKSET_ARMS` by default, results in `Data/taskset/bo/<out>/` with the normalization fields; its summary prints the P6 gate on log regret and the secondary views (`taskset_view`) |
+| `harness/taskset.py` | Stage P6: TaskSet. `select()` (list the `gresearch` bucket, the protocol's screening order and eligibility, write `Data/taskset/<task>.npz` with `U` (1000, 8), `val`, `test` (1000, 5 seeds, 51) raw float32, and `tasks.json`: order, every screening result, selected tasks, fidelity groups; resumable), `names()`, `groups()`, `load()` (seed 0 capped at the initial loss, `init`, `best`, capped seed means), `unit_coords`, `capped`, `eligible`, `rho_top`. Curve index 0..50 = steps 0..10,000; levels `LOW, FINAL = 5, 50` |
+| `cluster/p6.sbatch` | P6 on Unity: `p4_task.py --bench taskset`, 1000 array tasks (100 tasks × 10 replicates), the 6 P6 arms, into `Data/taskset/bo/main/` |
 | `cluster/p4_task.py`, `cluster/p4.sbatch`, `cluster/p5.sbatch`, `cluster/setup_env.sh` | P4 and P5 on the Unity cluster (Slurm, account `pi_lulukang_umass_edu`): a 350-task array, task t = dataset t // 10 × replicate t % 10, the arms cheapest first via `lcbench_bo.run_job`, into `Data/lcbench/bo/main/` (resumable; unreadable JSONs rerun). `p4.sbatch` runs P4's 10 arms (the default `--arms`), `p5.sbatch` `--arms rff_ad2`. `setup_env.sh` builds the CPU env `mfrff_cpu` in `/work/pi_lulukang_umass_edu/$USER/envs/` (the mfrff_gpu versions, CPU torch, no GPU stacks) |
 | `bo_experiments/bo_settings.py`, `bo_noisy_<fn>.py` | Phase 4: shared models, criteria, optimizer settings and command line; one driver per benchmark (perdikaris, branin, hartmann3, hartmann6) |
 | `bo_experiments/m_min_study.py` | Small-N calibration study of `m_min` (coverage, mean z², RMSE). GPy GP reference if available. Saves `plots/bo/m_min_study.npz` |

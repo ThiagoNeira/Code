@@ -73,13 +73,18 @@ ARM_RFF = {'rff_mf_ei': (EPOCHS, 1.0), 'rff_ad3': (EPOCHS3, 2.0), 'rff_mf3': (EP
 MF_ARMS = ('rff_mf_ei', 'rff_mfkg', 'gp_mfkg', 'rff_ad3', 'rff_mf3', 'rff_ad2')   # arms that choose the level
 DEV_DATASETS = ('adult', 'MiniBooNE', 'credit-g', 'jasmine')  # looked at closely before P5 (Phase 0, alpha_1^2 check)
 HB_RUNGS = {'hb2': [5, 51], 'hb4': [2, 6, 17, 51], 'bohb': [2, 6, 17, 51], 'dehb': [2, 6, 17, 51]}
+BUDGET_TS = 30 * 50                            # TaskSet (P6): 30 full runs in curve-index units (200 steps each)
+HB_RUNGS_TS = {'hb2': [5, 50], 'hb4': [2, 6, 17, 50], 'bohb': [2, 6, 17, 50], 'dehb': [2, 6, 17, 50]}
+TASKSET_ARMS = ('rff_ad2', 'rff_mf_ei', 'gp_ei', 'rff_l1', 'bohb', 'random')   # P6 protocol
+GATE6_ARMS = ('rff_ad2',)                      # P6 gate (bo/CLAUDE.md): rff_ad2 vs gp_ei, log regret
 PAIRS = [('rff_mf_ei', 'gp_ei'), ('rff_mfkg', 'gp_ei'), ('rff_mfkg', 'gp_mfkg'), ('rff_mfkg', 'rff_mf_ei'),
          ('gp_mfkg', 'gp_ei'), ('rff_mf_ei', 'rff_l1'), ('rff_l1', 'gp_ei'), ('rff_mf_ei', 'random'),
          ('rff_mf_ei', 'hb4'), ('rff_mf_ei', 'bohb'), ('rff_mf_ei', 'dehb'), ('rff_mfkg', 'bohb'), ('rff_mfkg', 'dehb'),
          ('gp_ei', 'bohb'), ('gp_ei', 'dehb'),
          ('rff_ad3', 'gp_ei'), ('rff_ad3', 'rff_mf_ei'), ('rff_ad3', 'rff_mf3'), ('rff_ad3', 'rff_ad2'),
          ('rff_ad3', 'rff_l1'), ('rff_mf3', 'rff_mf_ei'), ('rff_ad2', 'rff_mf_ei'), ('rff_ad3', 'bohb'),
-         ('rff_ad2', 'gp_ei'), ('rff_ad2', 'rff_l1'), ('rff_ad2', 'rff_mfkg'), ('rff_ad2', 'bohb')]
+         ('rff_ad2', 'gp_ei'), ('rff_ad2', 'rff_l1'), ('rff_ad2', 'rff_mfkg'), ('rff_ad2', 'bohb'),
+         ('rff_ad2', 'random')]
 GATE_ARMS, GATE_REF, GATE_ALPHA = ('rff_mf_ei', 'rff_mfkg'), 'gp_ei', 0.05   # stage P gate (bo/CLAUDE.md)
 GATE5_ARMS = ('rff_ad2',)                      # P5 gate (bo/CLAUDE.md): one primary arm vs gp_ei, no correction
 
@@ -97,8 +102,31 @@ def design(ds_idx, rep, n, L=2):
     return {1: perm[:N_FULL], 0: perm[N_FULL:N_FULL + N_LOW]}, perm[:N_SF]
 
 
-def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
-    """One arm on one replicate of one dataset; writes and returns its result dict."""
+def bench_setup(bench, name):
+    """
+    (Curves, budget, output transform, HB rungs, extra result fields) of one dataset or task. 'lcbench':
+    balanced error, epochs {5, 51}, cap 1. 'taskset' (P6, bo/CLAUDE.md): seed-0 valid1 / test losses
+    capped at the initial loss, curve indices {5, 50} (steps 1,000 and 10,000), cap = the initial loss;
+    the extra fields hold the normalization scale and the seed-mean curves for the secondary analysis.
+    """
+    from harness.replay import Curves
+    if bench == 'taskset':
+        from harness import taskset as ts
+        ds = ts.load(name)
+        C = Curves(ds['U'], ds['val'], ds['test'], [ts.LOW, ts.FINAL])
+        fm = ds['val_mean'][:, ts.FINAL]
+        extra = dict(init=ds['init'], best=ds['best'], scale=ds['init'] - ds['best'],
+                     _final_mean=fm, scale_mean=float(ds['init'] - fm.min()))
+        return C, BUDGET_TS, dict(kind='log', cap=ds['init']), HB_RUNGS_TS, extra
+    if bench != 'lcbench':
+        raise ValueError(f"unknown bench {bench!r}")
+    ds = lc.load(name)
+    return (Curves(ds['U'], lc.balanced_error(ds, 'val'), lc.balanced_error(ds, 'test'), EPOCHS),
+            BUDGET, TRANSFORM, HB_RUNGS, {})
+
+
+def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
+    """One arm on one replicate of one dataset (or TaskSet task); writes and returns its result dict."""
     import torch       # in every job, before the model's BLAS runs: torch's DLLs fail to load otherwise (Windows),
                        # and a loky worker may run a torch arm after an MF-RFF one
     torch.set_num_threads(1)
@@ -110,8 +138,7 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
     path = pathlib.Path(out_dir) / f"{name}_r{rep}_{arm}.json"
     if path.exists():
         return json.loads(path.read_text())
-    ds = lc.load(name)
-    C = Curves(ds['U'], lc.balanced_error(ds, 'val'), lc.balanced_error(ds, 'test'), EPOCHS)
+    C, budget, transform, rungs, extra = bench_setup(bench, name)
     init_mf, init_sf = design(ds_idx, rep, C.n)
     seed = 1000 * rep + ds_idx
     settings = dict(BAYES_BO, **({'n_samples': n_samples} if n_samples else {}))
@@ -119,29 +146,31 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
     with threadpool_limits(limits=1, user_api='blas'):
         if arm in ARM_RFF:
             epochs, power = ARM_RFF[arm]
-            Ca = C if epochs == EPOCHS else Curves(C.U, C.val, C.test, epochs)
-            init = init_mf if epochs == EPOCHS else design(ds_idx, rep, C.n, L=len(epochs))[0]
+            if bench != 'lcbench' and epochs != EPOCHS:
+                raise ValueError(f"{arm} (L = {len(epochs)}) runs on LCBench only")
+            Ca = C if epochs == EPOCHS or bench != 'lcbench' else Curves(C.U, C.val, C.test, epochs)
+            init = init_mf if epochs == EPOCHS or bench != 'lcbench' else design(ds_idx, rep, C.n, L=len(epochs))[0]
             mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
-            recs, info = run_rff(Ca, init, BUDGET, mk, TRANSFORM, seed=seed,
+            recs, info = run_rff(Ca, init, budget, mk, transform, seed=seed,
                                  select_kw=None if power == 1.0 else {'alpha1_power': power})
         elif arm == 'rff_mfkg':
             mk = lambda: MF_RFF_bayes(C.d, linear=True, seed=seed, verbose=False, n_jobs=1, **settings)
-            recs, info = run_rff_mfkg(C, init_mf, BUDGET, mk, TRANSFORM, seed=seed)
+            recs, info = run_rff_mfkg(C, init_mf, budget, mk, transform, seed=seed)
         elif arm == 'rff_l1':
             mk = lambda: MF_RFF_bayes(C.d, seed=seed, verbose=False, n_jobs=1, **settings)
-            recs, info = run_rff(C.target_only(), {0: init_sf}, BUDGET, mk, TRANSFORM, seed=seed)
+            recs, info = run_rff(C.target_only(), {0: init_sf}, budget, mk, transform, seed=seed)
         elif arm == 'gp_mfkg':
-            recs, info = run_gp('mfkg', C, init_mf, BUDGET, TRANSFORM, seed=seed)
+            recs, info = run_gp('mfkg', C, init_mf, budget, transform, seed=seed)
         elif arm == 'gp_ei':
-            recs, info = run_gp('logei', C.target_only(), {0: init_sf}, BUDGET, TRANSFORM, seed=seed)
+            recs, info = run_gp('logei', C.target_only(), {0: init_sf}, budget, transform, seed=seed)
         elif arm == 'random':
-            recs, info = random_search(C, init_sf, BUDGET, np.random.default_rng([seed, 3]))
+            recs, info = random_search(C, init_sf, budget, np.random.default_rng([seed, 3]))
         elif arm == 'bohb':
-            recs, info = bohb(C, BUDGET, np.random.default_rng([seed, 7]), HB_RUNGS[arm])
+            recs, info = bohb(C, budget, np.random.default_rng([seed, 7]), rungs[arm])
         elif arm == 'dehb':
-            recs, info = dehb(C, BUDGET, HB_RUNGS[arm], seed=seed)
-        elif arm in HB_RUNGS:
-            recs, info = hyperband(C, BUDGET, np.random.default_rng([seed, 4]), HB_RUNGS[arm])
+            recs, info = dehb(C, budget, rungs[arm], seed=seed)
+        elif arm in rungs:
+            recs, info = hyperband(C, budget, np.random.default_rng([seed, 4]), rungs[arm])
         else:
             raise ValueError(f"unknown arm {arm!r}")
     res = dict(dataset=name, rep=rep, arm=arm, time=time.perf_counter() - t0,
@@ -153,6 +182,10 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None):
                chosen=[[int(i), int(l)] for i, l in info.get('chosen', [])],
                levels=[int(l) for l in info.get('levels', [])])
     res['info'] = {k: (float(v) if isinstance(v, (np.floating, float)) else v) for k, v in res['info'].items()}
+    if bench != 'lcbench':                  # TaskSet: normalization scales, seed-mean regret (secondary)
+        fm = extra.pop('_final_mean')
+        res.update(bench=bench, **extra,
+                   regret_mean=[float(fm[i] - fm.min()) if i >= 0 else float('nan') for i in res['index']])
     path.write_text(json.dumps(res))
     return res
 
@@ -170,21 +203,48 @@ def at_cost(res, c):
     return res['regret'][k], res['test'][k], (res['regret_pool'][k] if 'regret_pool' in res else np.nan)
 
 
-def summarize(results, groups):
-    arms = [a for a in ARMS if any(r['arm'] == a for r in results)]
-    names = sorted({r['dataset'] for r in results}, key=str.lower)
-    tab = {}
+def taskset_view(results, view):
+    """
+    TaskSet (P6) results with the regrets rescaled: 'log' (the gate's) is log(loss of the recommendation)
+    - log(pool's best final valid1 loss, seed 0), which does not depend on the initial loss; 'norm' (the
+    protocol's first choice, replaced on 7 Dec 2026 before any BO result: some tasks start at 1e3-1e7,
+    which makes it about 0 for every arm there) divides the regret and the pool-wide regret by the task's
+    scale (initial valid1 loss minus the pool's best); 'raw' leaves them in loss units; 'mean' replaces the regret by the seed-mean regret over TaskSet's 5 seeds, divided
+    by scale_mean (pool-wide regret dropped).
+    """
+    out = []
     for r in results:
-        tab.setdefault((r['arm'], r['dataset']), []).append(r)
-    cuts = {'half': BUDGET / 2, 'budget': BUDGET}
-    # per (cut, arm, dataset): mean over replicates of regret, test error; plus time and levels
-    M = {}
-    for (a, n), rs in tab.items():
-        for cut, c in cuts.items():
-            v = np.array([at_cost(r, c) for r in rs], float)
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)       # all-NaN columns (pool-wide of baselines)
-                M[(cut, a, n)] = np.nanmean(v, axis=0)
+        r = dict(r)
+        if view == 'norm':
+            r['regret'] = [v / r['scale'] for v in r['regret']]
+            if 'regret_pool' in r:
+                r['regret_pool'] = [v / r['scale'] for v in r['regret_pool']]
+        elif view == 'log':
+            lr = lambda v: float(np.log1p(v / r['best'])) if np.isfinite(v) else float('nan')
+            r['regret'] = [lr(v) for v in r['regret']]
+            if 'regret_pool' in r:
+                r['regret_pool'] = [lr(v) for v in r['regret_pool']]
+        elif view == 'mean':
+            r['regret'] = [v / r['scale_mean'] for v in r['regret_mean']]
+            r.pop('regret_pool', None)
+        out.append(r)
+    return out
+
+
+def summarize(results, groups, bench='lcbench'):
+    if bench == 'taskset':
+        print("TaskSet (P6): regret = log(final valid1 loss of the recommendation) - log(pool's best), seed 0")
+        summarize(taskset_view(results, 'log'), groups, bench='taskset_log')
+        for view, text in (('norm', 'normalized regret, (loss - best) / (initial - best)'),
+                           ('raw', 'unnormalized regret (loss units)'),
+                           ('mean', 'seed-mean regret over the 5 seeds, normalized by scale_mean')):
+            M, tab, members = regret_table(taskset_view(results, view), BUDGET_TS)
+            print_gate(M, tab, members, primary=GATE6_ARMS, title=f'P6 secondary, {text}')
+        return
+    arms = [a for a in ARMS if any(r['arm'] == a for r in results)]
+    budget = BUDGET_TS if bench.startswith('taskset') else BUDGET
+    cuts = {'half': budget / 2, 'budget': budget}
+    M, tab, names = regret_table(results, budget)
     print(f"\n{len(names)} datasets, replicates per arm: "
           + ", ".join(f"{a} {int(np.median([len(tab[(a, n)]) for n in names if (a, n) in tab]))}" for a in arms))
     for gname, members in [('all', names)] + [(g, [n for n in names if n in groups.get(g, [])])
@@ -229,13 +289,33 @@ def summarize(results, groups):
                 p = wilcoxon(diff).pvalue if ok.sum() >= 6 and np.any(diff != 0) else np.nan
                 cells.append(f"{cut}: {int(np.sum(diff > 0)):2d}/{ok.sum():2d} (ties {int(np.sum(diff == 0))}) p={p:5.3f}")
             print(f"    {a + ' vs ' + b:18s} " + "   ".join(cells))
-        if gname == 'all':
+        if gname == 'all' and bench.startswith('taskset'):
+            print_gate(M, tab, members, primary=GATE6_ARMS, title='P6 gate (log regret, primary)')
+        elif gname == 'all':
             print_gate(M, tab, members)
             if any(a in arms for a in GATE5_ARMS):
                 print_gate(M, tab, members, primary=GATE5_ARMS, title='P5 gate')
                 dev_out = [n for n in members if n not in DEV_DATASETS]
                 print_gate(M, tab, dev_out, primary=GATE5_ARMS,
                            title=f'P5 gate without the {len(members) - len(dev_out)} development datasets (sensitivity)')
+
+
+def regret_table(results, budget):
+    """
+    M[(cut, arm, dataset)] = mean over replicates of (regret, test, pool-wide regret) at half the budget
+    and at the budget; tab[(arm, dataset)] = the runs; and the datasets, sorted.
+    """
+    tab = {}
+    for r in results:
+        tab.setdefault((r['arm'], r['dataset']), []).append(r)
+    M = {}
+    for (a, n), rs in tab.items():
+        for cut, c in (('half', budget / 2), ('budget', budget)):
+            v = np.array([at_cost(r, c) for r in rs], float)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)       # all-NaN columns (pool-wide of baselines)
+                M[(cut, a, n)] = np.nanmean(v, axis=0)
+    return M, tab, sorted({r['dataset'] for r in results}, key=str.lower)
 
 
 def holm(p):
@@ -308,37 +388,47 @@ def main():
     ap.add_argument('--n-samples', type=int, default=None, help="override BAYES_BO's n_samples (checks only)")
     ap.add_argument('--pilot', action='store_true', help="2 datasets (adult, credit-g) x 3 replicates")
     ap.add_argument('--summary', action='store_true', help="summarize the saved jobs and exit")
+    ap.add_argument('--bench', default='lcbench', choices=('lcbench', 'taskset'),
+                    help="taskset: P6 on the tasks of Data/taskset/tasks.json (python -m harness.taskset)")
     a = ap.parse_args()
-    names = lc.names()
-    if not names:
-        raise SystemExit("No Data/lcbench/*.npz: run `python -m bo_experiments.lcbench_fidelity --convert` first.")
-    groups = json.loads((DATA / "lcbench" / "fidelity.json").read_text()).get('groups', {})
+    if a.bench == 'taskset':
+        from harness import taskset as ts
+        names, groups = ts.names(), ts.groups()
+        if not names:
+            raise SystemExit("No Data/taskset/tasks.json: run `python -m harness.taskset` first.")
+        if '--arms' not in sys.argv:
+            a.arms = list(TASKSET_ARMS)
+    else:
+        names = lc.names()
+        if not names:
+            raise SystemExit("No Data/lcbench/*.npz: run `python -m bo_experiments.lcbench_fidelity --convert` first.")
+        groups = json.loads((DATA / "lcbench" / "fidelity.json").read_text()).get('groups', {})
     idx = {n: i for i, n in enumerate(names)}
-    out_dir = DATA / "lcbench" / "bo" / (a.out or ('pilot' if a.pilot else 'main'))
+    out_dir = DATA / a.bench / "bo" / (a.out or ('pilot' if a.pilot else 'main'))
     out_dir.mkdir(parents=True, exist_ok=True)
     if a.summary:
-        summarize(load_results(out_dir), groups)
+        summarize(load_results(out_dir), groups, a.bench)
         return
     if a.pilot:
-        names, a.reps = ['adult', 'credit-g'], 3
+        names, a.reps = (['adult', 'credit-g'] if a.bench == 'lcbench' else names[:2]), 3
     if a.datasets:
         names = a.datasets
     # slow arms first, so the pool stays busy at the end
     order = {arm: i for i, arm in enumerate(('rff_ad3', 'rff_mf3', 'rff_ad2', 'rff_mf_ei', 'rff_mfkg', 'gp_mfkg',
                                                'gp_ei', 'rff_l1', 'dehb', 'bohb', 'random', 'hb2', 'hb4'))}
     assert sorted(order) == sorted(ARMS)
-    jobs = sorted([(n, idx[n], rep, arm, str(out_dir), a.n_samples)
+    jobs = sorted([(n, idx[n], rep, arm, str(out_dir), a.n_samples, a.bench)
                    for n in names for rep in range(a.reps) for arm in a.arms], key=lambda j: order[j[3]])
     todo = [j for j in jobs if not (out_dir / f"{j[0]}_r{j[2]}_{j[3]}.json").exists()]
-    print(f"P4 replayed BO: {len(names)} datasets x {a.reps} replicates x {len(a.arms)} arms = {len(jobs)} jobs "
-          f"({len(jobs) - len(todo)} saved), {a.workers} workers, budget {BUDGET} epochs -> {out_dir}", flush=True)
+    print(f"{'P6' if a.bench == 'taskset' else 'P4'} replayed BO ({a.bench}): {len(names)} datasets x {a.reps} replicates x {len(a.arms)} arms = {len(jobs)} jobs "
+          f"({len(jobs) - len(todo)} saved), {a.workers} workers, budget {BUDGET_TS if a.bench == 'taskset' else BUDGET} -> {out_dir}", flush=True)
     from joblib import Parallel, delayed
     t0 = time.perf_counter()
     for i, res in enumerate(Parallel(n_jobs=a.workers, backend='loky', return_as='generator_unordered')(
             delayed(run_job)(*j) for j in todo)):
         print(f"  {i + 1}/{len(todo)} {res['dataset']} r{res['rep']} {res['arm']}: regret {res['regret'][-1]:.4f}, "
               f"{res['time']:.0f}s (elapsed {time.perf_counter() - t0:.0f}s)", flush=True)
-    summarize(load_results(out_dir), groups)
+    summarize(load_results(out_dir), groups, a.bench)
     print(f"\nsaved under {out_dir}")
 
 

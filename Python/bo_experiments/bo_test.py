@@ -1161,6 +1161,9 @@ def phase8():
       Q7. L = 3 (stage P5): prefix records and restart cost with epochs {5, 17, 51}; lcbench_bo's L = 3
           design (the L = 2 design's full curves, disjoint levels); an MF-RFF loop with alpha_1^2
           (accounting as Q2).
+      Q8. TaskSet (stage P6, harness/taskset.py) on synthetic arrays: unit coordinates, capping at the
+          initial loss, the eligibility rule, load(); an alpha_1^2 loop on capped loss curves with
+          levels {5, 50} (accounting as Q2).
     """
     from harness.replay import Curves, run_rff, run_gp, random_search, hyperband, _init_cost, _prefix_observe
     print("Phase 8: replay harness on synthetic learning curves")
@@ -1247,6 +1250,60 @@ def phase8():
     recs, info = run_rff(C3, init3, budget3, mk3, dict(kind='log', cap=1.0), seed=0,
                          select_kw={'alpha1_power': 2.0})
     accounting("Q7 MF-RFF MF-LogEI, L = 3, alpha_1^2", info, init3, recs, budget3, C=C3)
+
+    # ---- Q8. TaskSet (stage P6, harness/taskset.py) on synthetic arrays: unit coordinates, capping,
+    # eligibility, load(), and an alpha_1^2 loop on capped loss curves with levels {5, 50}
+    import tempfile
+    from harness import taskset as ts
+    hp = {f"c{k}": [dict(learning_rate=10.0 ** -k, beta1=1 - 10.0 ** -(k + 1), beta2=1 - 10.0 ** -(k + 2),
+                         epsilon=10.0 ** (k - 8), l1=10.0 ** -(2 * k), l2=10.0 ** -k, linear_decay=1e-7 * (k + 1),
+                         exponential_decay=1e-6 * (k + 1)), 'adam8p_wide_grid'] for k in range(4)}
+    Uts = ts.unit_coords(hp, [f"c{k}" for k in (2, 0, 3, 1)])
+    report_bool("Q8 TaskSet unit coordinates: log10 (1 - beta for the betas), min-max scaled per column",
+                np.allclose(Uts[:, 0], [1 / 3, 1, 0, 2 / 3]) and np.allclose(Uts[:, 1], [1 / 3, 1, 0, 2 / 3])
+                and np.allclose(Uts[:, 3], [2 / 3, 0, 1, 1 / 3]) and Uts.min() == 0 and Uts.max() == 1)
+    cap_in = np.array([[3.0, np.nan, np.inf, 7.0, -np.inf, 4.9]])
+    report_bool("Q8 TaskSet capping: NaN, +-inf and losses above the initial loss -> the initial loss",
+                np.array_equal(ts.capped(cap_in, 5.0), [[3.0, 5.0, 5.0, 5.0, 5.0, 4.9]]))
+    m_ts, T = 200, ts.FINAL + 1
+    good = np.full((m_ts, T), 2.0)
+    good[:, 0] = 2.0 + 0.01 * rng.standard_normal(m_ts)
+    good[:, ts.FINAL] = 2.5                                    # diverged above the initial loss: capped
+    good[:12, ts.FINAL] = 1.7                                  # 12 / 200 = 0.06 below 0.9 x initial
+    few = good.copy()
+    few[10:12, ts.FINAL] = 1.9                                 # 10 / 200 = 0.05 ... and 9 / 200 below
+    few[9, ts.FINAL] = np.nan
+    neg = good.copy()
+    neg[3, 20] = -0.1
+    e_ok, e_few, e_neg = ts.eligible(good, good), ts.eligible(few, few), ts.eligible(good, neg)
+    report_bool(f"Q8 TaskSet eligibility: share 0.06 passes ({e_ok[2]:.3f}), 0.045 fails ({e_few[2]:.3f}), a "
+                f"negative test loss fails ({e_neg[1]})",
+                e_ok[0] and np.isclose(e_ok[2], 0.06) and not e_few[0] and np.isclose(e_few[2], 0.045)
+                and not e_neg[0] and 'non-positive' in e_neg[1])
+    with tempfile.TemporaryDirectory() as tmp:
+        V = np.stack([good + 0.01 * s for s in range(5)], axis=1)          # (m, 5 seeds, T)
+        V[0, 1, ts.FINAL] = np.nan
+        np.savez_compressed(pathlib.Path(tmp) / "toy.npz", U=rng.random((m_ts, 8)),
+                            val=V.astype(np.float32), test=(V + 0.1).astype(np.float32))
+        z = ts.load("toy", out=tmp)
+        V32 = V.astype(np.float32).astype(float)
+        iv = float(np.nanmedian(V32[:, 0, 0]))
+        report_bool("Q8 TaskSet load: seed 0 capped at its initial loss, best = min final, seed means capped",
+                    np.array_equal(z['val'], ts.capped(V32[:, 0], iv)) and z['init'] == iv
+                    and z['best'] == ts.capped(V32[:, 0], iv)[:, ts.FINAL].min()
+                    and np.allclose(z['val_mean'], ts.capped(V32, iv).mean(axis=1))
+                    and np.isclose(z['val_mean'][0, ts.FINAL], np.mean([1.7, iv, 1.72, 1.73, 1.74]), atol=1e-6))
+    # capped loss curves with blow-ups, levels {5, 50} as in P6
+    final_l = 0.5 + 2.0 * np.sum((U - 0.4) ** 2, axis=1)
+    curve = final_l[:, None] + (3.0 - final_l[:, None]) * np.exp(-np.arange(T)[None, :] / tau[:, None])
+    curve[U[:, 1] > 0.85, 10:] = np.inf                                   # diverged runs
+    curve = ts.capped(curve, 3.0)
+    Cts = Curves(U, curve, curve + 0.05, [ts.LOW, ts.FINAL])
+    init_ts = {1: perm[:3], 0: perm[3:15]}
+    budget_ts = _init_cost(Cts, init_ts) + 2 * 50 + 6 * 5
+    recs, info = run_rff(Cts, init_ts, budget_ts, mk, dict(kind='log', cap=3.0), seed=0,
+                         select_kw={'alpha1_power': 2.0})
+    accounting("Q8 TaskSet-like capped curves, levels {5, 50}, alpha_1^2", info, init_ts, recs, budget_ts, C=Cts)
 
     recs, info = random_search(C, perm[:4], 10 * 51, np.random.default_rng(1))
     reg = [r['regret'] for r in recs]
