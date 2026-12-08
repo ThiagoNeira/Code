@@ -42,8 +42,9 @@ Phase 3f (pool mode, stage P3): P1 candidate_mask; P2 bo_select over a candidate
   argmax per unit cost for every criterion; P3 a prefix-mode pool loop never repeats a pair.
 Phase 8 (replay harness, harness/replay.py, generated curves): Q1 lookups and prefix observations
   (promotions restart at full cost); Q2 MF-RFF pool loop: cost accounting, no repeated pair; Q3
-  random search; Q4 Hyperband bracket sizes and cost; Q5 pool MFKG (discrete KG exactness, MF-RFF and
-  GP loops, GP KG vs BoTorch fantasies); Q6 BOHB and DEHB.
+  random search; Q4 Hyperband bracket sizes, cost and paid flags; Q5 pool MFKG (discrete KG exactness,
+  MF-RFF and GP loops, GP KG vs BoTorch fantasies); Q6 BOHB and DEHB; Q7 L = 3; Q8 TaskSet; Q9 failed
+  final fit, saved-result settings; Q10 gate input checks.
 """
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))  # Python/, so a plain `python <file>` also works
@@ -1004,6 +1005,12 @@ def phase8():
       Q8. TaskSet (stage P6, harness/taskset.py) on generated arrays: unit coordinates, capping at the
           initial loss, the eligibility rule, load(); an alpha_1^2 loop on capped loss curves with
           levels {5, 50} (accounting as Q2).
+      Q9. a failed final fit is flagged (info['final_fallback']); lcbench_bo.saved_result compares saved
+          settings, accepts results saved without them, writes atomically.
+      Q10. the gate refuses results that do not match its registered design (disjoint replicates, a
+          missing primary arm, duplicates, NaN, a missing dataset) instead of testing them.
+    Records carry 'paid' (Q2-Q6): False only for Hyperband-family arms before their first target
+    evaluation, and lcbench_bo.at_cost skips those.
     """
     from harness.replay import Curves, run_rff, run_gp, random_search, hyperband, _init_cost, _prefix_observe
     print("Phase 8: replay harness on generated learning curves")
@@ -1050,10 +1057,10 @@ def phase8():
         report_bool(f"{name}: {len(info['chosen'])} decisions, levels {np.bincount(info['levels'], minlength=nl).tolist()}, "
                     f"promotions {promos}; "
                     f"spent {info['spent']:g} = initial + sum of cost[level] ({expect:g}) <= {budget:g}; "
-                    f"no repeated or lower pair; {info['n_fallback']} fallback(s), final fit ok",
+                    f"no repeated or lower pair; {info['n_fallback']} fallback(s), final fit ok, all records paid",
                     ok and np.isclose(info['spent'], expect) and info['spent'] <= budget + 1e-9
                     and info['n_fallback'] == 0 and info['final_fallback'] is None
-                    and np.isfinite(recs[-1]['regret']))
+                    and np.isfinite(recs[-1]['regret']) and all(r['paid'] for r in recs))
 
     perm = rng.permutation(n)
     init = {1: perm[:3], 0: perm[3:15]}
@@ -1149,9 +1156,9 @@ def phase8():
     recs, info = random_search(C, perm[:4], 10 * 51, np.random.default_rng(1))
     reg = [r['regret'] for r in recs]
     idx = [r['index'] for r in recs]
-    report_bool(f"Q3 random search: {len(recs)} target evaluations, spent {info['spent']:g}, regret non-increasing",
+    report_bool(f"Q3 random search: {len(recs)} target evaluations, spent {info['spent']:g}, regret non-increasing, all paid",
                 len(recs) == 10 and info['spent'] == 510 and all(a >= b for a, b in zip(reg, reg[1:]))
-                and recs[0]['index'] == perm[0])
+                and recs[0]['index'] == perm[0] and all(r['paid'] for r in recs))
 
     recs, info = hyperband(C, 500, np.random.default_rng(2), [5, 51])
     lv = [r['level'] for r in recs]
@@ -1164,6 +1171,18 @@ def phase8():
     report_bool(f"Q4 Hyperband {{2, 6, 17, 51}}: first bracket 27 -> 9 -> 3 -> 1, spent {info['spent']:g} <= 1530",
                 lv[:40] == [0] * 27 + [1] * 9 + [2] * 3 + [3] and info['spent'] <= 1530
                 and info['spent'] == sum([2, 6, 17, 51][l] for l in lv))
+    from bo_experiments.lcbench_bo import at_cost
+    k = lv.index(3)
+    paid = [r['paid'] for r in recs]
+    res = {'spent': [r['spent'] for r in recs], 'regret': [r['regret'] for r in recs],
+           'test': [r['test'] for r in recs], 'paid': paid}
+    c1 = recs[k]['spent']
+    legacy = {key: v for key, v in res.items() if key != 'paid'}
+    report_bool(f"Q4 Hyperband paid flags: the {k} records before the first target evaluation unpaid, the rest paid; "
+                f"at_cost skips them (NaN below {c1:g} epochs, then the paid recommendation; results without "
+                f"'paid' read as before)",
+                paid == [False] * k + [True] * (len(recs) - k) and np.isnan(at_cost(res, c1 - 1e-6)[0])
+                and at_cost(res, c1)[0] == recs[k]['regret'] and at_cost(legacy, c1 - 1e-6)[0] == recs[k - 1]['regret'])
 
     # ---- Q5. pool MFKG
     from harness.replay import discrete_kg, rff_kg_inputs, run_rff_mfkg, bohb, _f
@@ -1251,6 +1270,51 @@ def phase8():
                 none_before and same and len(mism) == 2 and legacy and trunc and no_tmp
                 and s_mf == json.loads(json.dumps(s_mf)) and s_mf['model']['n_samples'] != 50)
 
+    # ---- Q10. gate input checks (lcbench_bo.gate_input_problems) on synthetic results, 8 datasets
+    import io, contextlib
+    dsets = [f"ds{j}" for j in range(8)]
+    g_rng = np.random.default_rng(5)
+
+    def grid(arms=('rff_mf_ei', 'rff_mfkg', 'gp_ei'), reps=None):
+        out = []
+        for ds in dsets:
+            for a in arms:
+                for rep in (reps or {}).get(a, range(10)):
+                    v = 0.05 + 0.01 * g_rng.random() - (0.01 if a == 'rff_mf_ei' else 0.0)
+                    out.append({'arm': a, 'dataset': ds, 'rep': rep, 'spent': [100.0, lb.BUDGET],
+                                'regret': [0.5, v], 'test': [0.5, v], 'index': [0, 1]})
+        return out
+
+    def gate(results, registered=dsets):
+        M, tab, members = lb.regret_table(results, lb.BUDGET)
+        try:
+            return lb.gate_tests(M, tab, members, budget=lb.BUDGET, registered=registered)
+        except lb.GateInputError as e:
+            return e
+
+    valid = grid()
+    ok_res = gate(valid)
+    nan_run = [dict(r, regret=[0.5, np.nan]) if (r['arm'], r['dataset'], r['rep']) == ('gp_ei', 'ds3', 4) else r
+               for r in valid]
+    cases = {'disjoint replicates': (grid(reps={'gp_ei': range(10, 20)}), 'replicates'),
+             'rff_mfkg missing': (grid(arms=('rff_mf_ei', 'gp_ei')), 'rff_mfkg: no results'),
+             'duplicate run': (valid + [valid[0]], 'duplicate'),
+             'NaN regret in one run': (nan_run, 'not finite'),
+             'dataset missing': ([r for r in valid if r['dataset'] != 'ds7'], 'registered dataset')}
+    caught = {name: isinstance(gate(rs), lb.GateInputError) and any(key in m for m in gate(rs).problems)
+              for name, (rs, key) in cases.items()}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        M, tab, members = lb.regret_table(cases['rff_mfkg missing'][0], lb.BUDGET)
+        lb.print_gate(M, tab, members, budget=lb.BUDGET, registered=dsets)
+    printed = out.getvalue()
+    report_bool(f"Q10 gate: a valid 8 x 10 x 3 grid is tested (rff_mf_ei {ok_res['rff_mf_ei'][0]}/8, Holm p "
+                f"{ok_res['rff_mf_ei'][3]:.4f}, family of 2); refused, not tested: "
+                f"{', '.join(k for k, v in caught.items() if v)}; print_gate says NOT EVALUATED, not a smaller family",
+                isinstance(ok_res, dict) and ok_res['rff_mf_ei'][:2] == (8, 8) and ok_res['rff_mf_ei'][3] < 0.05
+                and np.isclose(ok_res['rff_mf_ei'][3], 2 * ok_res['rff_mf_ei'][2]) and all(caught.values())
+                and 'NOT EVALUATED' in printed and 'Holm over 2 tests' in printed and 'PASS' not in printed)
+
     # ---- Q6. BOHB and DEHB
     def rung_check(name, recs, info, rungs, budget_):
         seen_r = np.zeros((n, len(rungs)), dtype=bool)
@@ -1264,8 +1328,10 @@ def phase8():
     recs, info = bohb(C, 1530, np.random.default_rng(4), rungs4)
     ok, lv, cost_ok = rung_check("bohb", recs, info, rungs4, 1530)
     report_bool(f"Q6 BOHB: {len(recs)} evaluations, first bracket 27 -> 9 -> 3 -> 1, spent {info['spent']:g} = "
-                f"sum of rungs <= 1530, no pair below an observed rung, {info['n_model']} model-based proposals",
-                ok and cost_ok and lv[:40] == [0] * 27 + [1] * 9 + [2] * 3 + [3] and info['n_model'] > 0)
+                f"sum of rungs <= 1530, no pair below an observed rung, {info['n_model']} model-based proposals, "
+                f"unpaid until the first target evaluation",
+                ok and cost_ok and lv[:40] == [0] * 27 + [1] * 9 + [2] * 3 + [3] and info['n_model'] > 0
+                and [r['paid'] for r in recs] == [3 in lv[:j + 1] for j in range(len(lv))])
     try:
         from harness.replay import dehb
         import dehb as _dehb_pkg  # noqa: F401

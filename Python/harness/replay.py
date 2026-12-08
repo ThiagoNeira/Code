@@ -103,14 +103,19 @@ class Curves:
             return np.nan, np.nan, -1
         return float(self.val[i, self.final] - self.best), float(self.test[i, self.final]), int(i)
 
-    def record(self, spent, i, level=None, i_pool=False):
+    def record(self, spent, i, level=None, i_pool=False, paid=True):
         """
-        A record for recommendation i (None: no recommendation yet). Model arms also pass i_pool, the
-        pool-wide recommendation (best predicted target value over the whole pool, evaluated at the
-        target or not), scored as 'regret_pool', 'test_pool', 'index_pool'.
+        A record for recommendation i (None: no recommendation yet). 'paid' is False when i has not
+        been evaluated at the target by the arm (Hyperband-family arms before their first target
+        evaluation recommend the best configuration at the highest rung reached); its regret is the
+        configuration's final value all the same, so summaries skip unpaid records
+        (lcbench_bo.at_cost). Model arms also pass i_pool, the pool-wide recommendation (best
+        predicted target value over the whole pool, evaluated at the target or not), scored as
+        'regret_pool', 'test_pool', 'index_pool'.
         """
         reg, tst, idx = self._score(i)
-        rec = {'spent': float(spent), 'regret': reg, 'test': tst, 'index': idx, 'level': level}
+        rec = {'spent': float(spent), 'regret': reg, 'test': tst, 'index': idx, 'level': level,
+               'paid': bool(paid) and i is not None}
         if i_pool is not False:
             rec['regret_pool'], rec['test_pool'], rec['index_pool'] = self._score(i_pool)
         return rec
@@ -512,7 +517,8 @@ def random_search(curves, init_T, budget, rng):
 
 
 class _RungTracker:
-    """Evaluations at rung epochs with the restart cost; recommendation as Hyperband's."""
+    """Evaluations at rung epochs with the restart cost; recommendation as Hyperband's (the best target
+    value, or before any target evaluation the best at the highest rung reached, flagged unpaid)."""
 
     def __init__(self, curves, rungs):
         self.curves, self.rungs = curves, [int(e) for e in rungs]
@@ -541,8 +547,9 @@ class _RungTracker:
             self.best_T = (y, int(i))
         if r > self.best_hi[0] or (r == self.best_hi[0] and y < self.best_hi[1]):
             self.best_hi = (r, y, int(i))
-        rec_i = self.best_T[1] if self.best_T[1] is not None else self.best_hi[2]
-        self.recs.append(self.curves.record(self.spent, rec_i, level=r))
+        paid = self.best_T[1] is not None
+        rec_i = self.best_T[1] if paid else self.best_hi[2]
+        self.recs.append(self.curves.record(self.spent, rec_i, level=r, paid=paid))
         return y
 
 
@@ -572,8 +579,9 @@ def hyperband(curves, budget, rng, rungs, eta=3):
             best_T = (y, i)
         if r > best_hi[0] or (r == best_hi[0] and y < best_hi[1]):
             best_hi = (r, y, i)
-        rec_i = best_T[1] if best_T[1] is not None else best_hi[2]
-        recs.append(curves.record(spent, rec_i, level=r))
+        paid = best_T[1] is not None
+        rec_i = best_T[1] if paid else best_hi[2]
+        recs.append(curves.record(spent, rec_i, level=r, paid=paid))
         return y
 
     while True:

@@ -43,7 +43,10 @@ two-sided Wilcoxon tests across datasets. For all datasets together it also prin
 rff_mf_ei and rff_mfkg vs gp_ei at the budget, one-sided Wilcoxon (lower regret), Holm-corrected over
 the two tests, alpha 0.05; the gate passes if either arm passes. Once rff_ad2 results exist it also
 prints the P5 gate (GATE5_ARMS vs gp_ei, one test), over all datasets and, as a sensitivity check,
-without the development datasets (DEV_DATASETS).
+without the development datasets (DEV_DATASETS). A gate is computed only when the results match its
+registered design (gate_input_problems: every dataset, every primary arm and the reference, replicates
+0..GATE_REPS-1, no duplicates, finite regrets); otherwise it is reported as not evaluated. Regret at a
+cost (at_cost) skips unpaid records (Hyperband-family arms before their first target evaluation).
 
     python -m bo_experiments.lcbench_bo [--reps 10] [--workers 8] [--arms ...] [--datasets ...]
                                        [--out NAME] [--pilot] [--summary]
@@ -89,6 +92,7 @@ PAIRS = [('rff_mf_ei', 'gp_ei'), ('rff_mfkg', 'gp_ei'), ('rff_mfkg', 'gp_mfkg'),
          ('rff_ad2', 'random')]
 GATE_ARMS, GATE_REF, GATE_ALPHA = ('rff_mf_ei', 'rff_mfkg'), 'gp_ei', 0.05   # stage P gate (bo/CLAUDE.md)
 GATE5_ARMS = ('rff_ad2',)                      # P5 gate (bo/CLAUDE.md): one primary arm vs gp_ei, no correction
+GATE_REPS = 10                                 # replicates 0..9 per (dataset, arm), registered for every gate
 
 
 def design(ds_idx, rep, n, L=2):
@@ -253,6 +257,7 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
     res = dict(dataset=name, rep=rep, arm=arm, time=time.perf_counter() - t0,
                spent=[r['spent'] for r in recs], regret=[r['regret'] for r in recs],
                test=[r['test'] for r in recs], index=[r['index'] for r in recs],
+               paid=[bool(r['paid']) for r in recs],
                **({k: [r[k] for r in recs] for k in ('regret_pool', 'test_pool', 'index_pool')}
                   if recs and 'regret_pool' in recs[0] else {}),
                info={k: v for k, v in info.items() if k not in ('levels', 'chosen')},
@@ -270,11 +275,15 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
 
 def at_cost(res, c):
     """
-    (regret, test, pool-wide regret) of the last recommendation made with data costing at most c (NaN
-    before any; the pool-wide regret is NaN for arms without a model).
+    (regret, test, pool-wide regret) of the last paid recommendation made with data costing at most c
+    (NaN before any; the pool-wide regret is NaN for arms without a model). Unpaid records (res['paid']
+    False: a Hyperband-family arm before its first target evaluation, harness/replay.py) are skipped;
+    results saved before 'paid' was recorded count every record as paid (in stage P the last unpaid
+    record is at 159 epochs, so the half-budget and budget values do not change).
     """
     sp = np.asarray(res['spent'], float)
-    j = np.flatnonzero(sp <= c + 1e-9)
+    paid = np.asarray(res.get('paid', [True] * len(sp)), bool)
+    j = np.flatnonzero((sp <= c + 1e-9) & paid)
     if not len(j):
         return np.nan, np.nan, np.nan
     k = j[-1]
@@ -309,15 +318,21 @@ def taskset_view(results, view):
     return out
 
 
-def summarize(results, groups, bench='lcbench'):
+def summarize(results, groups, bench='lcbench', *, registered):
+    """
+    Prints the summary tables, the paired tests (two-sided leads) and the gates. `registered`: every
+    dataset (task) of the benchmark, the gates' registered design (gate_input_problems); a gate on
+    results that do not cover it is reported as not evaluated.
+    """
     if bench == 'taskset':
         print("TaskSet (P6): regret = log(final valid1 loss of the recommendation) - log(pool's best), seed 0")
-        summarize(taskset_view(results, 'log'), groups, bench='taskset_log')
+        summarize(taskset_view(results, 'log'), groups, bench='taskset_log', registered=registered)
         for view, text in (('norm', 'normalized regret, (loss - best) / (initial - best)'),
                            ('raw', 'unnormalized regret (loss units)'),
                            ('mean', 'seed-mean regret over the 5 seeds, normalized by scale_mean')):
             M, tab, members = regret_table(taskset_view(results, view), BUDGET_TS)
-            print_gate(M, tab, members, primary=GATE6_ARMS, title=f'P6 secondary, {text}')
+            print_gate(M, tab, members, primary=GATE6_ARMS, title=f'P6 secondary, {text}',
+                       budget=BUDGET_TS, registered=registered)
         return
     arms = [a for a in ARMS if any(r['arm'] == a for r in results)]
     budget = BUDGET_TS if bench.startswith('taskset') else BUDGET
@@ -368,14 +383,18 @@ def summarize(results, groups, bench='lcbench'):
                 cells.append(f"{cut}: {int(np.sum(diff > 0)):2d}/{ok.sum():2d} (ties {int(np.sum(diff == 0))}) p={p:5.3f}")
             print(f"    {a + ' vs ' + b:18s} " + "   ".join(cells))
         if gname == 'all' and bench.startswith('taskset'):
-            print_gate(M, tab, members, primary=GATE6_ARMS, title='P6 gate (log regret, primary)')
+            print_gate(M, tab, members, primary=GATE6_ARMS, title='P6 gate (log regret, primary)',
+                       budget=budget, registered=registered)
         elif gname == 'all':
-            print_gate(M, tab, members)
+            print_gate(M, tab, members, budget=budget, registered=registered)
             if any(a in arms for a in GATE5_ARMS):
-                print_gate(M, tab, members, primary=GATE5_ARMS, title='P5 gate')
+                print_gate(M, tab, members, primary=GATE5_ARMS, title='P5 gate', budget=budget,
+                           registered=registered)
                 dev_out = [n for n in members if n not in DEV_DATASETS]
+                reg_out = [n for n in registered if n not in DEV_DATASETS]
                 print_gate(M, tab, dev_out, primary=GATE5_ARMS,
-                           title=f'P5 gate without the {len(members) - len(dev_out)} development datasets (sensitivity)')
+                           title=f'P5 gate without the {len(registered) - len(reg_out)} development datasets (sensitivity)',
+                           budget=budget, registered=reg_out)
 
 
 def regret_table(results, budget):
@@ -408,22 +427,70 @@ def holm(p):
     return np.where(np.isfinite(p), adj, np.nan)
 
 
-def gate_tests(M, tab, members, primary=GATE_ARMS, ref=GATE_REF, cut='budget'):
+class GateInputError(ValueError):
+    """The results given to a gate do not match its registered design (gate_input_problems)."""
+
+    def __init__(self, problems):
+        self.problems = list(problems)
+        super().__init__(f"{len(self.problems)} problem(s): " + "; ".join(self.problems[:5]))
+
+
+def gate_input_problems(tab, members, arms, budget, registered, reps=GATE_REPS, cut='budget'):
+    """
+    Why the results cannot be used for a gate, as a list of messages (empty: they can). The gate's
+    design is registered in advance: `registered` datasets, the arms `arms` (primary arms and the
+    reference), replicates 0..reps-1 in every (arm, dataset) cell. Each problem below would otherwise
+    change the test silently: datasets missing or not registered, an arm missing from a dataset,
+    replicate sets that differ between arms (pairing) or contain duplicates, a run whose regret at
+    `cut` is not finite (it would drop out of the mean over replicates, or the dataset out of the test).
+    """
+    probs = []
+    missing, extra = sorted(set(registered) - set(members)), sorted(set(members) - set(registered))
+    if missing:
+        probs.append(f"{len(missing)} registered dataset(s) not in the results, e.g. {missing[:3]}")
+    if extra:
+        probs.append(f"{len(extra)} dataset(s) not registered for this gate, e.g. {extra[:3]}")
+    c = budget if cut == 'budget' else budget / 2
+    want = list(range(reps))
+    for a in arms:
+        absent = [n for n in members if not tab.get((a, n))]
+        if absent:
+            probs.append(f"{a}: no results on {len(absent)} of {len(members)} datasets, e.g. {absent[:3]}")
+        for n in members:
+            rs = tab.get((a, n), [])
+            if not rs:
+                continue
+            ids = sorted(r['rep'] for r in rs)
+            if len(ids) != len(set(ids)):
+                probs.append(f"{a} on {n}: duplicate replicates {sorted({i for i in ids if ids.count(i) > 1})}")
+            if sorted(set(ids)) != want:
+                probs.append(f"{a} on {n}: replicates {sorted(set(ids))}, registered 0..{reps - 1}")
+            bad = sorted(r['rep'] for r in rs if not np.isfinite(at_cost(r, c)[0]))
+            if bad:
+                probs.append(f"{a} on {n}: regret at the {cut} not finite in replicate(s) {bad}")
+    return probs
+
+
+def gate_tests(M, tab, members, primary=GATE_ARMS, ref=GATE_REF, cut='budget', *, budget, registered,
+               reps=GATE_REPS):
     """
     The stage P gate (bo/CLAUDE.md): for each primary arm, a paired one-sided Wilcoxon test over datasets
     that its mean-over-replicates regret at `cut` is lower than the reference arm's, Holm-corrected over
-    the primary arms. Returns {arm: (wins, n, p_one_sided, p_holm)}; p is NaN with fewer than 6 usable
-    datasets or no non-zero difference.
+    the primary arms. The family is `primary` as registered: an arm without results is an error, never a
+    smaller family. Raises GateInputError unless the results match the registered design
+    (gate_input_problems). Returns {arm: (wins, n, p_one_sided, p_holm)}; p is NaN if every difference
+    is zero (it then counts as 1 in Holm's ordering).
     """
+    probs = gate_input_problems(tab, members, tuple(primary) + (ref,), budget, registered, reps, cut)
+    if probs:
+        raise GateInputError(probs)
     out = {}
     for a in primary:
-        both = [n for n in members if (a, n) in tab and (ref, n) in tab]
-        va = np.array([M[(cut, a, n)][0] for n in both])
-        vr = np.array([M[(cut, ref, n)][0] for n in both])
-        ok = np.isfinite(va) & np.isfinite(vr)
-        d = va[ok] - vr[ok]                                   # negative: the primary arm is better
-        p = (wilcoxon(d, alternative='less').pvalue if ok.sum() >= 6 and np.any(d != 0) else np.nan)
-        out[a] = [int(np.sum(d < 0)), int(ok.sum()), p]
+        va = np.array([M[(cut, a, n)][0] for n in members])
+        vr = np.array([M[(cut, ref, n)][0] for n in members])
+        d = va - vr                                           # negative: the primary arm is better
+        p = wilcoxon(d, alternative='less').pvalue if len(d) >= 6 and np.any(d != 0) else np.nan
+        out[a] = [int(np.sum(d < 0)), len(d), p]
     for a, q in zip(out, holm([v[2] for v in out.values()])):
         out[a].append(q)
     return {a: tuple(v) for a, v in out.items()}
@@ -434,14 +501,21 @@ def n_levels(arm):
     return len(ARM_RFF[arm][0]) if arm in ARM_RFF else 2
 
 
-def print_gate(M, tab, members, alpha=GATE_ALPHA, primary=GATE_ARMS, ref=GATE_REF, title='stage P gate'):
-    primary = tuple(a for a in primary if any((a, n) in tab for n in members))
-    res = gate_tests(M, tab, members, primary=primary, ref=ref) if primary else {}
-    if not res:
-        return
-    holm_txt = f"Holm over {len(res)} tests" if len(res) > 1 else "one test, no correction"
-    print(f"  {title}: {' / '.join(res)} vs {ref}, regret at the budget; one-sided Wilcoxon "
+def print_gate(M, tab, members, alpha=GATE_ALPHA, primary=GATE_ARMS, ref=GATE_REF, title='stage P gate', *,
+               budget, registered):
+    holm_txt = f"Holm over {len(primary)} tests" if len(primary) > 1 else "one test, no correction"
+    print(f"  {title}: {' / '.join(primary)} vs {ref}, regret at the budget; one-sided Wilcoxon "
           f"(H1: lower regret), {holm_txt}, alpha {alpha}")
+    try:
+        res = gate_tests(M, tab, members, primary=primary, ref=ref, budget=budget, registered=registered)
+    except GateInputError as e:
+        print(f"    gate: NOT EVALUATED, the results do not match the registered design "
+              f"({len(registered)} datasets x {GATE_REPS} replicates x {len(primary) + 1} arms):")
+        for msg in e.problems[:8]:
+            print(f"      - {msg}")
+        if len(e.problems) > 8:
+            print(f"      ... and {len(e.problems) - 8} more")
+        return
     for a, (w, n, p, q) in res.items():
         verdict = 'PASS' if np.isfinite(q) and q < alpha else ('n/a' if not np.isfinite(q) else 'fail')
         print(f"    {a:10s} better on {w:2d}/{n:2d}   p one-sided={p:6.4f}   p Holm={q:6.4f}   {verdict}")
@@ -482,10 +556,11 @@ def main():
             raise SystemExit("No Data/lcbench/*.npz: run `python -m bo_experiments.lcbench_fidelity --convert` first.")
         groups = json.loads((DATA / "lcbench" / "fidelity.json").read_text()).get('groups', {})
     idx = {n: i for i, n in enumerate(names)}
+    registered = list(names)                   # every dataset / task: the gates' registered design
     out_dir = DATA / a.bench / "bo" / (a.out or ('pilot' if a.pilot else 'main'))
     out_dir.mkdir(parents=True, exist_ok=True)
     if a.summary:
-        summarize(load_results(out_dir), groups, a.bench)
+        summarize(load_results(out_dir), groups, a.bench, registered=registered)
         return
     if a.pilot:
         names, a.reps = (['adult', 'credit-g'] if a.bench == 'lcbench' else names[:2]), 3
@@ -515,7 +590,7 @@ def main():
             delayed(run_job)(*j) for j in todo)):
         print(f"  {i + 1}/{len(todo)} {res['dataset']} r{res['rep']} {res['arm']}: regret {res['regret'][-1]:.4f}, "
               f"{res['time']:.0f}s (elapsed {time.perf_counter() - t0:.0f}s)", flush=True)
-    summarize(load_results(out_dir), groups, a.bench)
+    summarize(load_results(out_dir), groups, a.bench, registered=registered)
     print(f"\nsaved under {out_dir}")
 
 
