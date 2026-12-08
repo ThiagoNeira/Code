@@ -562,6 +562,12 @@ def phase3_space():
     report_bool(f"S1 configs: ints for discrete parameters ({cfg})",
                 all(isinstance(cfg[n], int) for n in ('layers', 'hidden', 'batch'))
                 and all(isinstance(cfg[n], float) for n in ('lr', 'dropout')))
+    spp = SearchSpace([Param('lr', 1e-4, 1e-1, base=10), Param('batch', 16, 512, base=2)])
+    cfgs = spp.configs(np.random.default_rng(1).random((50, 2)))
+    lrs = sorted({c['lr'] for c in cfgs})
+    report_bool(f"S1 configs on power grids: 1e-4..1e-1 stays float ({lrs}), base 2 16..512 gives ints",
+                all(isinstance(c['lr'], float) and isinstance(c['batch'], int) for c in cfgs)
+                and np.allclose(lrs, [1e-4, 1e-3, 1e-2, 1e-1]) and {c['batch'] for c in cfgs} <= {16, 32, 64, 128, 256, 512})
     ok = True
     for u in U[:20]:
         N = sp.neighbors(u)
@@ -741,6 +747,36 @@ def phase3_loop():
     out = bo.ask()
     report_bool(f"L6 failed fit: fallback recorded, random point at the cheapest level ({out['record'].get('fallback')})",
                 'fallback' in out['record'] and out['level'] == 0 and 0 <= out['x'][0] <= 1)
+    bo = bl.BayesOptMF(make, sp, PERD_COSTS, criterion='mf_logei', seed=0, select_kw=LOOP_SELECT)
+    for l in range(2):
+        for x, y in zip(X_init[l], y_init[l]):
+            bo.tell(x, l, y)
+    out1 = bo.ask()
+    had_model = bo.model is not None
+    bo.tell(out1['x'], out1['level'], float(oracles[out1['level']](out1['x'][None])[0]))
+    bo.make_model = lambda: Boom()
+    out2 = bo.ask()
+    report_bool("L6 a fit that fails after a successful one leaves bo.model None (no stale model for evaluate)",
+                had_model and 'fallback' in out2['record'] and bo.model is None)
+
+    # ---- L7. initial design in prefix mode: one run per point, charged once at its top level
+    X0 = X_init[0]                                      # 8 points; the first 3 also at the target
+    Y0 = np.ravel(oracles[0](X0)); Y1 = np.ravel(oracles[1](X0[:3]))
+    c_prefix = 5 * PERD_COSTS[0] + 3 * PERD_COSTS[1]
+    c_single = 8 * PERD_COSTS[0] + 3 * PERD_COSTS[1]
+    res = {}
+    for label, Xi, Yi, mode in (('both levels', [X0, X0[:3]], [Y0, Y1], 'prefix'),
+                                ('target only', [X0[3:], X0[:3]], None, 'prefix'),
+                                ('single', [X0, X0[:3]], [Y0, Y1], 'single')):
+        b, _ = bl.run_bo_loop(lambda: Boom(), sp, oracles, PERD_COSTS, c_prefix, Xi, y_init=Yi,
+                              criterion='mf_logei', mode=mode)
+        res[label] = (b.spent, b.n_points(), np.sort(b.y[0]))
+    report_bool(f"L7 prefix initial design: listed at both levels or at the target only, N = [8, 3] for "
+                f"{c_prefix:g} ({res['both levels'][:2]}, {res['target only'][:2]}); single mode charges every "
+                f"pair ({res['single'][:2]}, expected {c_single:g})",
+                all(np.isclose(res[k][0], c_prefix) and list(res[k][1]) == [8, 3] for k in ('both levels', 'target only'))
+                and np.allclose(res['both levels'][2], np.sort(Y0)) and np.allclose(res['target only'][2], np.sort(Y0))
+                and np.isclose(res['single'][0], c_single) and list(res['single'][1]) == [8, 3])
 
 
 def phase3_pool():
@@ -1014,9 +1050,10 @@ def phase8():
         report_bool(f"{name}: {len(info['chosen'])} decisions, levels {np.bincount(info['levels'], minlength=nl).tolist()}, "
                     f"promotions {promos}; "
                     f"spent {info['spent']:g} = initial + sum of cost[level] ({expect:g}) <= {budget:g}; "
-                    f"no repeated or lower pair; {info['n_fallback']} fallback(s)",
+                    f"no repeated or lower pair; {info['n_fallback']} fallback(s), final fit ok",
                     ok and np.isclose(info['spent'], expect) and info['spent'] <= budget + 1e-9
-                    and info['n_fallback'] == 0 and np.isfinite(recs[-1]['regret']))
+                    and info['n_fallback'] == 0 and info['final_fallback'] is None
+                    and np.isfinite(recs[-1]['regret']))
 
     perm = rng.permutation(n)
     init = {1: perm[:3], 0: perm[3:15]}
@@ -1170,6 +1207,49 @@ def phase8():
                 "finite once a model exists",
                 all({'regret_pool', 'test_pool', 'index_pool'} <= set(r) for r in recs + recs_ei)
                 and all(np.isfinite(r['regret_pool']) for r in recs + recs_ei))
+
+    # ---- Q9. a failed final fit is flagged; saved results carry their settings
+    class Boom:
+        def fit(self, X, y):
+            raise RuntimeError("boom")
+    b0 = _init_cost(C, init)
+    _, info_a = run_rff(C, init, b0, lambda: Boom(), dict(kind='log', cap=1.0), seed=0)
+    _, info_b = run_rff_mfkg(C, init, b0, lambda: Boom(), dict(kind='log', cap=1.0), seed=0)
+    report_bool(f"Q9 failed final fit flagged in info['final_fallback'] (run_rff: {info_a['final_fallback']!r}; "
+                f"run_rff_mfkg: {info_b['final_fallback']!r})",
+                all(isinstance(f['final_fallback'], str) and 'boom' in f['final_fallback'] for f in (info_a, info_b)))
+
+    import json
+    from bo_experiments import lcbench_bo as lb
+    s_mf, s_mf2 = lb.job_settings('lcbench', 3, 'rff_ad2'), lb.job_settings('lcbench', 3, 'rff_ad2', n_samples=50)
+    s_ts = lb.job_settings('taskset', 3, 'rff_ad2')
+    with tempfile.TemporaryDirectory() as tmp:
+        p = pathlib.Path(tmp) / "x_r0_rff_ad2.json"
+        none_before = lb.saved_result(p, s_mf) is None
+        lb._write_json(p, {'regret': [0.1], 'settings': s_mf})
+        same = lb.saved_result(p, s_mf)['regret'] == [0.1]
+        no_tmp = sorted(f.name for f in pathlib.Path(tmp).iterdir()) == [p.name]
+        mism = []
+        for other in (s_mf2, s_ts):
+            try:
+                lb.saved_result(p, other)
+            except lb.SettingsMismatch as e:
+                mism.append(str(e))
+        p.write_text(json.dumps({'regret': [0.2]}))                    # saved before settings were recorded
+        legacy = lb.saved_result(p, s_mf)['regret'] == [0.2]
+        p.write_text('{"regret": [0.')                                 # truncated
+        try:
+            lb.saved_result(p, s_mf)
+            trunc = False
+        except lb.SettingsMismatch:
+            trunc = False
+        except ValueError:
+            trunc = True
+    report_bool(f"Q9 saved_result: None when missing, accepted with the same settings, SettingsMismatch on other "
+                f"n_samples / bench ({'; '.join(m.split('(')[1].split(')')[0] for m in mism)}), legacy file "
+                f"(no settings) accepted, truncated JSON -> ValueError; atomic write leaves no temporary file",
+                none_before and same and len(mism) == 2 and legacy and trunc and no_tmp
+                and s_mf == json.loads(json.dumps(s_mf)) and s_mf['model']['n_samples'] != 50)
 
     # ---- Q6. BOHB and DEHB
     def rung_check(name, recs, info, rungs, budget_):

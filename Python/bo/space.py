@@ -56,6 +56,14 @@ class Param:
     def discrete(self):
         return self.integer or self.base is not None
 
+    @property
+    def int_valued(self):
+        """Every grid value is an integer: integer parameters, and powers of an integer base from
+        base^0 up (e.g. batch sizes 16..512). Powers below 1, such as 1e-4..1e-1, are floats."""
+        if self.integer:
+            return True
+        return self.base is not None and float(self.base).is_integer() and self.k_lo >= 0
+
     def _t(self, v):
         """Value -> the coordinate that is linear in u (log v on log scales)."""
         return np.log(v) if self.log else v
@@ -120,9 +128,10 @@ class SearchSpace:
         return np.column_stack([p.from_unit(U[:, j], snap=snap) for j, p in enumerate(self.params)])
 
     def configs(self, U):
-        """(n, d) unit coordinates -> list of dicts, with int values for the discrete parameters."""
+        """(n, d) unit coordinates -> list of dicts: int values for the integer-valued parameters
+        (Param.int_valued), floats otherwise (a power grid such as 1e-4..1e-1 stays float)."""
         V = self.from_unit(U)
-        return [{p.name: (int(round(v[j])) if p.discrete else float(v[j])) for j, p in enumerate(self.params)}
+        return [{p.name: (int(round(v[j])) if p.int_valued else float(v[j])) for j, p in enumerate(self.params)}
                 for v in V]
 
     def snap(self, U):

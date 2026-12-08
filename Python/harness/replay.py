@@ -224,8 +224,9 @@ def run_rff(curves, init, budget, make_model, transform=None, seed=0, select_kw=
              gives levels below l. Its cost counts against `budget`.
     make_model : function returning a new, unfitted MF_RFF_bayes with L = curves.L levels.
     transform  : OutputTransform kwargs (e.g. dict(kind='log', cap=1.0)) or None.
-    Returns (records, info) with info = {'n_fallback', 'fit_time', 'acq_time', 'time', 'levels',
-    'chosen' [(index, level) per decision], 'spent'}.
+    Returns (records, info) with info = {'n_fallback' (decisions that fell back), 'final_fallback'
+    (None, or the error of a failed final fit: the last record is then the best observed target
+    value), 'fit_time', 'acq_time', 'time', 'levels', 'chosen' [(index, level) per decision], 'spent'}.
     """
     t0 = time.perf_counter()
     L, T = curves.L, curves.L - 1
@@ -263,14 +264,16 @@ def run_rff(curves, init, budget, make_model, transform=None, seed=0, select_kw=
         levels.append(out['level'])
         chosen.append((int(out['index']), int(out['level'])))
         _prefix_observe(out['index'], out['level'], bo.cand_seen, curves, tell)
+    final_fallback = None
     try:
         bo.fit()
-    except FAILURES:
+    except FAILURES as e:                       # the final record falls back to the best observed value
         bo.model = None
+        final_fallback = f"fit: {type(e).__name__}: {e}"
     r_in, r_pool = recommendation()
     recs.append(curves.record(bo.spent, r_in, i_pool=r_pool))
     hist = bo.history
-    info = {'n_fallback': int(sum('fallback' in h for h in hist)),
+    info = {'n_fallback': int(sum('fallback' in h for h in hist)), 'final_fallback': final_fallback,
             'fit_time': float(sum(h.get('fit_time', 0.0) for h in hist)),
             'acq_time': float(sum(h.get('acq_time', 0.0) for h in hist)),
             'time': time.perf_counter() - t0, 'levels': levels, 'chosen': chosen,
@@ -287,7 +290,8 @@ def _model_loop(curves, init, budget, seed, fit_and_score, select):
     configuration indices and raw values per level; rec_in / rec_pool are the in-sample and pool-wide
     recommendations. select(state, allowed, mask) -> (index, level) or None. A failed fit or selection falls back to a random
     allowed pair at the cheapest level (recommendation: best observed target value); 'n_fallback'
-    counts those decisions. Returns (records, info).
+    counts those decisions, and 'final_fallback' holds the error of a failed final fit (None if it
+    succeeded). Returns (records, info).
     """
     t0 = time.perf_counter()
     L, T = curves.L, curves.L - 1
@@ -313,13 +317,13 @@ def _model_loop(curves, init, budget, seed, fit_and_score, select):
         mask = candidate_mask(seen, 'prefix')
         allowed = [l for l in range(L) if costs[l] <= budget - spent + 1e-9 and mask[:, l].any()]
         ta = time.perf_counter()
-        state, rec_i, rec_p = None, None, None
+        state, rec_i, rec_p, fit_error = None, None, None, None
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
                 state, rec_i, rec_p = fit_and_score(I, Y)
-        except Exception:                                         # noqa: BLE001 (any fit failure)
-            state = None
+        except Exception as e:                                    # noqa: BLE001 (any fit failure)
+            state, fit_error = None, f"fit: {type(e).__name__}: {e}"
         tb = time.perf_counter()
         t_fit += tb - ta
         choice = None
@@ -334,6 +338,7 @@ def _model_loop(curves, init, budget, seed, fit_and_score, select):
             rec_i = rec_p = I[T][int(np.argmin(Y[T]))] if I[T] else None
         recs.append(curves.record(spent, rec_i, i_pool=rec_p))
         if not allowed:
+            final_fallback = fit_error if state is None else None    # the final record, no decision
             break
         if choice is None:
             n_fallback += 1
@@ -346,7 +351,8 @@ def _model_loop(curves, init, budget, seed, fit_and_score, select):
         chosen.append((i, l))
         _prefix_observe(i, l, seen, curves, tell)
 
-    return recs, {'n_fallback': int(n_fallback), 'fit_time': t_fit, 'acq_time': t_acq,
+    return recs, {'n_fallback': int(n_fallback), 'final_fallback': final_fallback,
+                  'fit_time': t_fit, 'acq_time': t_acq,
                   'time': time.perf_counter() - t0, 'levels': levels, 'chosen': chosen, 'spent': spent}
 
 

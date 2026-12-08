@@ -12,7 +12,9 @@ folder, Data/lcbench/bo/main/, one JSON per (dataset, replicate, arm), so
 
 Arms run cheapest first, so a task that hits its time limit loses at most the slow ones. Finished
 arms are skipped, so a resubmitted task picks up where it stopped; an unreadable JSON (a task killed
-while writing) is deleted and rerun. One arm failing does not stop the others; the task then exits 1.
+while writing before writes became atomic) is deleted and rerun. A result saved with other settings
+(lcbench_bo.saved_result) is left alone and its arm counts as failed. One arm failing does not stop
+the others; the task then exits 1.
 
     python cluster/p4_task.py                       # uses $SLURM_ARRAY_TASK_ID
     python cluster/p4_task.py --task 17 [--arms random hb2] [--out NAME]
@@ -22,14 +24,13 @@ while writing) is deleted and rerun. One arm failing does not stop the others; t
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))  # Python/
 import argparse
-import json
 import os
 import time
 import traceback
 
 from harness import lcbench as lc
 from paths import DATA
-from bo_experiments.lcbench_bo import run_job, ARMS, TASKSET_ARMS
+from bo_experiments.lcbench_bo import run_job, job_settings, saved_result, SettingsMismatch, ARMS, TASKSET_ARMS
 
 REPS = 10
 P4_ARMS = ('random', 'hb2', 'hb4', 'bohb', 'dehb', 'rff_l1', 'gp_ei', 'rff_mfkg', 'rff_mf_ei', 'gp_mfkg')
@@ -73,14 +74,17 @@ def main():
     failed = []
     for arm in [x for x in ORDER if x in a.arms]:
         path = out_dir / f"{name}_r{rep}_{arm}.json"
-        if path.exists():
-            try:
-                json.loads(path.read_text())
+        try:
+            if saved_result(path, job_settings(a.bench, ds_idx, arm)) is not None:
                 print(f"  {arm}: already saved", flush=True)
                 continue
-            except ValueError:
-                print(f"  {arm}: unreadable JSON, rerunning", flush=True)
-                path.unlink()
+        except SettingsMismatch as e:
+            failed.append(arm)
+            print(f"  {arm}: NOT RUN: {e}", flush=True)
+            continue
+        except ValueError:
+            print(f"  {arm}: unreadable JSON, rerunning", flush=True)
+            path.unlink()
         t0 = time.perf_counter()
         try:
             res = run_job(name, ds_idx, rep, arm, str(out_dir), bench=a.bench)

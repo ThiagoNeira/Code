@@ -288,7 +288,9 @@ class BayesOptMF:
 
     # ---- model
     def fit(self):
-        """Fits a new model on all data (outputs transformed). Returns (model, warning messages)."""
+        """Fits a new model on all data (outputs transformed). Returns (model, warning messages).
+        If the fit raises, self.model is None afterwards, never an earlier model."""
+        self.model, self._model_N = None, None
         self.transform.fit(self.y)
         yt = [self.transform.transform(y) for y in self.y]
         with warnings.catch_warnings(record=True) as rec:
@@ -400,6 +402,34 @@ class BayesOptMF:
 # =====================================================================
 # Closed loop (benchmarks)
 # =====================================================================
+def _tell_initial(bo, oracles, X_init, y_init, count_init_cost):
+    """Records run_bo_loop's initial design (its docstring gives the cost rule of each mode)."""
+    space = bo.space
+    listed = []                                    # (level, x, y) in listing order
+    for l, X in enumerate(X_init):
+        X = np.asarray(X, dtype=float)
+        if X.size == 0:
+            continue
+        X = X.reshape(-1, space.d)
+        Y = (np.ravel(oracles[l](space.from_unit(X))) if y_init is None or y_init[l] is None
+             else np.ravel(y_init[l]))
+        listed += [(l, x, float(y)) for x, y in zip(X, Y)]
+    if bo.mode != 'prefix':
+        for l, x, y in listed:
+            bo.tell(x, l, y, cost=bo.costs[l] if count_init_cost else 0.0)
+        return
+    runs = {}                                      # snapped point -> [x as listed first, {level: y}]
+    for l, x, y in listed:
+        runs.setdefault(tuple(bo._unit(x)), [x, {}])[1][l] = y
+    for k in range(bo.L):                          # level by level, points in listing order
+        for x, ys in runs.values():
+            top = max(ys)
+            if k > top:
+                continue
+            y = ys[k] if k in ys else float(np.ravel(oracles[k](space.from_unit(bo._unit(x)[None])))[0])
+            bo.tell(x, k, y, cost=bo.costs[top] if (k == top and count_init_cost) else 0.0)
+
+
 def run_bo_loop(make_model, space, oracles, costs, budget, X_init, y_init=None, criterion='mf_logei',
                 mode='single', seed=0, transform=None, evaluate=None, count_init_cost=True,
                 recommend_mode='in_sample', select_kw=None, verbose=False):
@@ -408,10 +438,14 @@ def run_bo_loop(make_model, space, oracles, costs, budget, X_init, y_init=None, 
 
     oracles  : list of L functions, oracles[l](V) -> y for an (n, d) array of values.
     X_init   : list of L arrays of initial unit coordinates; y_init: their outputs (None: evaluated
-               with the oracles).
+               with the oracles). In 'prefix' mode a point listed at level l is one run to level l:
+               its levels 0..l are all recorded (values from y_init where the point is listed at that
+               level, else from the oracles) and it is charged cost[l] once, as in the loop. In
+               'single' and 'nested' mode every listed (point, level) pair is charged cost[level].
     budget   : total cost, the initial design included when count_init_cost (the default).
     evaluate : optional function(bo, model) -> dict, added to each record after its fit (e.g. the
-               regret of the recommendation).
+               regret of the recommendation). It is skipped when that fit failed (the record then
+               holds 'fallback'), so it never sees an earlier model.
     Other arguments as in BayesOptMF. In 'nested' mode an evaluation at level l runs levels 0..l
     (each charged); in 'prefix' mode it observes levels 0..l for the cost of level l.
 
@@ -419,19 +453,14 @@ def run_bo_loop(make_model, space, oracles, costs, budget, X_init, y_init=None, 
     """
     bo = BayesOptMF(make_model, space, costs, criterion=criterion, mode=mode, budget=budget,
                     transform=transform, seed=seed, recommend_mode=recommend_mode, select_kw=select_kw)
-    for l, X in enumerate(X_init):
-        X = np.atleast_2d(np.asarray(X, dtype=float))
-        Y = (np.ravel(oracles[l](space.from_unit(X))) if y_init is None or y_init[l] is None
-             else np.ravel(y_init[l]))
-        for x, y in zip(X, Y):
-            bo.tell(x, l, y, cost=bo.costs[l] if count_init_cost else 0.0)
+    _tell_initial(bo, oracles, X_init, y_init, count_init_cost)
 
     while True:
         out = bo.ask()
         if out is None:
             break
         rec, level = out['record'], out['level']
-        if evaluate is not None and bo.model is not None:
+        if evaluate is not None and bo.model is not None:          # None when this ask's fit failed
             rec.update(evaluate(bo, bo.model))
         V = space.from_unit(out['x'][None])
         for k in acq.observed_levels(level, mode):

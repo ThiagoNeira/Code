@@ -33,8 +33,10 @@ alpha_1 in MF-LogEI per arm (ARM_RFF):
 The first pilot (Data/lcbench/bo/pilot_v1) names rff_mf_ei 'rff_mf' in its files. It also had gp_mf,
 the MF GP with augmented EI (MF-LogEI): it spent the whole budget after the initial design at epoch 5, so it was replaced by gp_mfkg.
 
-Each (dataset, replicate, arm) job is saved to Data/lcbench/bo/<out>/<dataset>_r<rep>_<arm>.json and
-skipped when it exists, so a stopped run resumes. Model arms also record the pool-wide
+Each (dataset, replicate, arm) job is saved (atomically) to Data/lcbench/bo/<out>/<dataset>_r<rep>_<arm>.json
+with its settings (job_settings) and the git commit, and skipped when it exists, so a stopped run resumes.
+A saved result whose settings differ from the current ones stops the run (SettingsMismatch); results
+saved before settings were recorded are accepted. Model arms also record the pool-wide
 recommendation (best predicted final error over all configurations, as MFKG assumes) as
 'regret_pool', a diagnostic. The summary prints the regret at half the budget and at the budget (median over datasets of the mean over replicates), per dataset group, and paired
 two-sided Wilcoxon tests across datasets. For all datasets together it also prints the stage P gate:
@@ -125,8 +127,81 @@ def bench_setup(bench, name):
             BUDGET, TRANSFORM, HB_RUNGS, {})
 
 
+class SettingsMismatch(RuntimeError):
+    """A saved result was produced with other settings than the current job's."""
+
+
+def job_settings(bench, ds_idx, arm, n_samples=None):
+    """
+    The settings that determine one job's result (besides the dataset and replicate in its file name):
+    saved with it as 'settings' and compared when a run resumes (saved_result). JSON-normalized.
+    """
+    from bo_experiments.bo_settings import BAYES_BO
+    ts = bench == 'taskset'
+    final = 50 if ts else lc.FINAL
+    rungs = (HB_RUNGS_TS if ts else HB_RUNGS).get(arm)
+    if arm in ARM_RFF:
+        levels = [5, 50] if ts else ARM_RFF[arm][0]
+    elif arm in ('rff_mfkg', 'gp_mfkg'):
+        levels = [5, 50] if ts else EPOCHS
+    elif arm in ('rff_l1', 'gp_ei', 'random'):
+        levels = [final]
+    else:
+        levels = rungs
+    s = dict(bench=bench, arm=arm, ds_idx=ds_idx, budget=BUDGET_TS if ts else BUDGET, levels=levels,
+             transform=dict(kind='log', cap='initial loss') if ts else TRANSFORM,
+             design=dict(full=N_FULL, low=N_LOW, sf=N_SF, mid3=N_MID3, low3=N_LOW3), seed='1000 * rep + ds_idx')
+    if arm.startswith('rff_'):
+        s['model'] = dict(BAYES_BO, **({'n_samples': n_samples} if n_samples else {}))
+        s['alpha1_power'] = ARM_RFF[arm][1] if arm in ARM_RFF else None
+    return json.loads(json.dumps(s))
+
+
+def saved_result(path, settings):
+    """
+    The result saved at `path`, or None if there is none. A result saved with a 'settings' entry must
+    match `settings` (else SettingsMismatch); one saved before settings were recorded is accepted as is.
+    A truncated file raises ValueError (json).
+    """
+    path = pathlib.Path(path)
+    if not path.exists():
+        return None
+    res = json.loads(path.read_text())
+    saved = res.get('settings')
+    if saved is not None and saved != settings:
+        keys = sorted(k for k in set(saved) | set(settings) if saved.get(k) != settings.get(k))
+        raise SettingsMismatch(f"{path} was saved with other settings ({', '.join(keys)}); "
+                               "delete it or write to another --out folder")
+    return res
+
+
+def _write_json(path, obj):
+    """Writes atomically: a temporary file in the same folder, then a rename (no half-written JSON)."""
+    path = pathlib.Path(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj))
+    os.replace(tmp, path)
+
+
+_COMMIT = []                                   # cache of _commit (a plain list: run_job is pickled by joblib)
+
+
+def _commit():
+    """The code's git commit (provenance only, not compared on resume), or None."""
+    if not _COMMIT:
+        import subprocess
+        try:
+            out = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=pathlib.Path(__file__).resolve().parent,
+                                 capture_output=True, text=True, timeout=10)
+            _COMMIT.append((out.stdout.strip() or None) if out.returncode == 0 else None)
+        except (OSError, subprocess.SubprocessError):
+            _COMMIT.append(None)
+    return _COMMIT[0]
+
+
 def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
-    """One arm on one replicate of one dataset (or TaskSet task); writes and returns its result dict."""
+    """One arm on one replicate of one dataset (or TaskSet task); writes and returns its result dict.
+    A result already saved with the same settings is returned as is (saved_result)."""
     import torch       # in every job, before the model's BLAS runs: torch's DLLs fail to load otherwise (Windows),
                        # and a loky worker may run a torch arm after an MF-RFF one
     torch.set_num_threads(1)
@@ -136,8 +211,10 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
     from bo_experiments.bo_settings import BAYES_BO
 
     path = pathlib.Path(out_dir) / f"{name}_r{rep}_{arm}.json"
-    if path.exists():
-        return json.loads(path.read_text())
+    sig = job_settings(bench, ds_idx, arm, n_samples)
+    res = saved_result(path, sig)
+    if res is not None:
+        return res
     C, budget, transform, rungs, extra = bench_setup(bench, name)
     init_mf, init_sf = design(ds_idx, rep, C.n)
     seed = 1000 * rep + ds_idx
@@ -186,7 +263,8 @@ def run_job(name, ds_idx, rep, arm, out_dir, n_samples=None, bench='lcbench'):
         fm = extra.pop('_final_mean')
         res.update(bench=bench, **extra,
                    regret_mean=[float(fm[i] - fm.min()) if i >= 0 else float('nan') for i in res['index']])
-    path.write_text(json.dumps(res))
+    res.update(settings=sig, commit=_commit())
+    _write_json(path, res)
     return res
 
 
@@ -419,7 +497,16 @@ def main():
     assert sorted(order) == sorted(ARMS)
     jobs = sorted([(n, idx[n], rep, arm, str(out_dir), a.n_samples, a.bench)
                    for n in names for rep in range(a.reps) for arm in a.arms], key=lambda j: order[j[3]])
-    todo = [j for j in jobs if not (out_dir / f"{j[0]}_r{j[2]}_{j[3]}.json").exists()]
+    todo, mismatched = [], []
+    for j in jobs:                          # saved results must match this run's settings (saved_result)
+        try:
+            if saved_result(out_dir / f"{j[0]}_r{j[2]}_{j[3]}.json", job_settings(j[6], j[1], j[3], j[5])) is None:
+                todo.append(j)
+        except SettingsMismatch as e:
+            mismatched.append(str(e))
+    if mismatched:
+        sys.exit(f"{len(mismatched)} saved results do not match this run's settings, e.g.\n  "
+                 + "\n  ".join(mismatched[:5]))
     print(f"{'P6' if a.bench == 'taskset' else 'P4'} replayed BO ({a.bench}): {len(names)} datasets x {a.reps} replicates x {len(a.arms)} arms = {len(jobs)} jobs "
           f"({len(jobs) - len(todo)} saved), {a.workers} workers, budget {BUDGET_TS if a.bench == 'taskset' else BUDGET} -> {out_dir}", flush=True)
     from joblib import Parallel, delayed
