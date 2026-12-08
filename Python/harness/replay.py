@@ -719,10 +719,17 @@ def bohb(curves, budget, rng, rungs, eta=3, **kde_kw):
 def dehb(curves, budget, rungs, eta=3, seed=0):
     """
     DEHB over the pool, with min_fidelity = rungs[-1] / eta^(R - 1) so that DEHB's fidelity grid has
-    one value per rung (each mapped to the nearest rung). A proposal goes to the nearest (Euclidean,
-    unit cube) configuration not yet seen at that rung or above; DEHB is told that configuration's
-    error (nearest-neighbour lookup). Stops when the next evaluation does not fit the budget.
-    Returns (records, info).
+    one value per rung (each mapped to the nearest rung). Each DEHB configuration ID is bound to one
+    pool row for the whole run: the first time an ID is asked, its vector goes to the nearest
+    (Euclidean, unit cube) row not bound to another ID; a promotion (same ID, higher rung) evaluates
+    that same row. DEHB is told the row's error. An ID asked again at a rung where its row was
+    already evaluated (or above) is told the stored value at no cost and makes no record: no
+    (configuration, rung) pair is paid twice. Stops when the next evaluation does not fit the budget.
+    Returns (records, info); info['config_ids'] gives the DEHB ID of each evaluation, 'mean_map_dist'
+    the mean distance of the bindings, 'n_repeat' the free lookups.
+
+    Until Dec 2026 every ask was mapped afresh to the nearest row not yet seen at that rung, so a
+    promoted ID could land on a different row than the one DEHB had ranked (P4's dehb results).
     """
     import tempfile
     import ConfigSpace as CS
@@ -742,20 +749,33 @@ def dehb(curves, budget, rungs, eta=3, seed=0):
         fids = np.asarray(opt.fidelities, dtype=float)
         if len(fids) != R:
             raise RuntimeError(f"DEHB fidelity grid {fids} does not match the rungs {tr.rungs}")
-        n_dist = 0.0
+        row_of, bound = {}, np.zeros(curves.n, dtype=bool)   # DEHB config ID -> its pool row
+        config_ids, n_dist, n_repeat, run = [], 0.0, 0, 0
         while True:
             job = opt.ask()
             r = int(np.argmin(np.abs(fids - float(job['fidelity']))))
+            cid = int(job['config_id'])
+            if cid not in row_of:
+                cand = np.flatnonzero(~bound)
+                if not len(cand):
+                    break
+                x = np.array([job['config'][k] for k in names], dtype=float)
+                dist = np.sum((curves.U[cand] - x) ** 2, axis=1)
+                row_of[cid] = int(cand[np.argmin(dist)])
+                bound[row_of[cid]] = True
+                n_dist += float(np.sqrt(dist.min()))
+            i = row_of[cid]
+            if tr.seen[i, r:].any():                    # already paid for at this rung or above
+                n_repeat, run = n_repeat + 1, run + 1
+                if run > 10000:
+                    raise RuntimeError("DEHB keeps asking configurations already evaluated")
+                opt.tell(job, {'fitness': float(curves.val[i, tr.rungs[r]]), 'cost': 0.0})
+                continue
+            run = 0
             if not tr.fits(r, budget):
                 break
-            cand = tr.unseen(r)
-            if not len(cand):
-                break
-            x = np.array([job['config'][k] for k in names], dtype=float)
-            dist = np.sum((curves.U[cand] - x) ** 2, axis=1)
-            i = int(cand[np.argmin(dist)])
-            n_dist += float(np.sqrt(dist.min()))
             y = tr.evaluate(i, r)
+            config_ids.append(cid)
             opt.tell(job, {'fitness': y, 'cost': float(tr.rungs[r])})
-    n_eval = len(tr.recs)
-    return tr.recs, {'spent': tr.spent, 'mean_map_dist': n_dist / max(n_eval, 1), 'chosen': tr.chosen}
+    return tr.recs, {'spent': tr.spent, 'mean_map_dist': n_dist / max(len(row_of), 1), 'n_repeat': n_repeat,
+                     'chosen': tr.chosen, 'config_ids': config_ids}

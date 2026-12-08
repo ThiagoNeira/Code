@@ -1344,6 +1344,16 @@ def phase8():
                     f"spent {info['spent']:g} = sum of rungs <= 1530, no pair below an observed rung, "
                     f"mean mapping distance {info['mean_map_dist']:.3f}",
                     ok and cost_ok and lv[:27] == [0] * 27 and len(recs) > 40)
+        rows_of, rungs_of = {}, {}
+        for cid, (j, r) in zip(info['config_ids'], info['chosen']):
+            rows_of.setdefault(cid, set()).add(j)
+            rungs_of.setdefault(cid, []).append(r)
+        n_prom = sum(len(v) > 1 for v in rungs_of.values())
+        report_bool(f"Q6 DEHB identity: each of {len(rows_of)} DEHB configuration IDs stays on one pool row across "
+                    f"rungs ({n_prom} promoted), each row has one ID, {info['n_repeat']} free repeat lookup(s)",
+                    len(info['config_ids']) == len(info['chosen']) and n_prom > 0
+                    and all(len(v) == 1 for v in rows_of.values())
+                    and len({next(iter(v)) for v in rows_of.values()}) == len(rows_of))
 
     try:
         import botorch  # noqa: F401

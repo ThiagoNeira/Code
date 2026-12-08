@@ -55,7 +55,7 @@ This file covers the multi-fidelity Bayesian optimization (BO) project built on 
 - **Pool MFKG** (`replay.discrete_kg`, `_kg_select`): the multi-fidelity knowledge gradient of Wu et al. (2019) with the inner maximum over the finite pool, i.e. the discrete KG of Frazier, Powell and Dayanik (2009). KG(x, l) = E[max_i μ⁺_T(x_i)] − max_i μ_T(x_i), with μ⁺ linear in the standardized observation Z, computed exactly from the upper envelope of the lines a_i + b_i Z (lines dominated by the current best on |Z| ≤ 10 are dropped). The choice is argmax over unseen pairs of KG / cost[l]; only the observation at level l enters, not the free lower levels of a prefix run (which trace-aware KG would use).
   - GP inputs: the exact posterior covariances; bo_test Q5 matches BoTorch's `fantasize` Monte Carlo KG.
   - MF-RFF inputs (`rff_kg_inputs`): a = −mean_T and covariances from the centred coupled draws of `trajectory_moments`, with Var y_l = Var_s Z_l + mean σ²_l: Gaussian conditioning on the draws, as in ALC, with Monte Carlo error from S. An exact MF-RFF KG (closed form at the target through per-trajectory cross-leverages and a Student-t mixture; a 1-D quadrature with rank-one updates for a level-0 observation) needs new model methods: deferred until `rff_mfkg` proves worth it (approval required).
-- **BOHB** reimplements hpbandster's KDE config generator with its defaults (the best 15% as the good set, 64 samples per proposal, bandwidth factor 3, minimum bandwidth 1e-3, a third of proposals random, at least d + 1 points per model, normal-reference bandwidths, the highest rung with a model); hpbandster itself needs `netifaces` compiled from source. **DEHB** uses the `dehb` 0.1.2 package through ask/tell (min_fidelity 51/27 maps its grid {1.9, 5.7, 17, 51} onto the rungs). Each proposal goes to the nearest configuration (Euclidean, unit cube) not yet seen at that rung or above.
+- **BOHB** reimplements hpbandster's KDE config generator with its defaults (the best 15% as the good set, 64 samples per proposal, bandwidth factor 3, minimum bandwidth 1e-3, a third of proposals random, at least d + 1 points per model, normal-reference bandwidths, the highest rung with a model); hpbandster itself needs `netifaces` compiled from source. **DEHB** uses the `dehb` 0.1.2 package through ask/tell (min_fidelity 51/27 maps its grid {1.9, 5.7, 17, 51} onto the rungs). Each proposal goes to the nearest configuration (Euclidean, unit cube) not yet seen at that rung or above; DEHB binds each of its configuration IDs to one pool row, so a promotion evaluates the row DEHB ranked (since Dec 2026, see P4).
 - **GP MF-LogEI collapsed in the first pilot:** BoTorch's MF GP with augmented EI spent every decision after the initial design at epoch 5 (192 of 192), because its α₁ and α₂ stay near 1 at unseen configurations, so a 10× cheaper evaluation always wins. It was replaced by `gp_mfkg`, which nearly collapses too (95–98% of decisions at epoch 5) with no better pool-wide regret: the acquisition is the problem, not the recommendation rule. `gp_mfkg` is also the slowest arm (9–23 min per run on LCBench).
 - For scale: LCBench's recorded training time has a median of about 12 s for 5 epochs and 126 s for 51. On adult the overhead of the MF arms is about 9–13% (MF-RFF) and 21–33% (MF GP) of the training time of a full budget.
 
@@ -66,16 +66,18 @@ This file covers the multi-fidelity Bayesian optimization (BO) project built on 
 
   | Arm | regret, half budget | regret, budget | rank, half | rank, budget | informative, budget | uninformative, budget |
   |---|---|---|---|---|---|---|
-  | rff_mf_ei | 0.0233 | 0.0033 | 6.3 | 3.4 | 0.0012 | 0.0074 |
-  | rff_mfkg | 0.0163 | 0.0047 | 5.3 | 3.9 | 0.0025 | 0.0081 |
+  | rff_mf_ei | 0.0233 | 0.0033 | 6.3 | 3.5 | 0.0012 | 0.0074 |
+  | rff_mfkg | 0.0163 | 0.0047 | 5.4 | 3.9 | 0.0025 | 0.0081 |
   | rff_l1 | 0.0208 | 0.0064 | 6.1 | 4.0 | 0.0065 | 0.0064 |
-  | gp_mfkg | 0.0247 | 0.0081 | 7.6 | 5.9 | 0.0032 | 0.0115 |
+  | gp_mfkg | 0.0247 | 0.0081 | 7.6 | 6.0 | 0.0032 | 0.0115 |
   | gp_ei | 0.0165 | 0.0045 | 4.1 | 3.3 | 0.0017 | 0.0067 |
-  | random | 0.0242 | 0.0162 | 7.8 | 8.6 | 0.0224 | 0.0141 |
-  | hb2 | 0.0249 | 0.0172 | 6.5 | 7.8 | 0.0247 | 0.0131 |
-  | hb4 | 0.0208 | 0.0107 | 4.7 | 6.2 | 0.0135 | 0.0106 |
+  | random | 0.0242 | 0.0162 | 7.9 | 8.6 | 0.0224 | 0.0141 |
+  | hb2 | 0.0249 | 0.0172 | 6.6 | 7.8 | 0.0247 | 0.0131 |
+  | hb4 | 0.0208 | 0.0107 | 4.7 | 6.4 | 0.0135 | 0.0106 |
   | bohb | 0.0136 | 0.0073 | 2.8 | 4.7 | 0.0057 | 0.0116 |
-  | dehb | 0.0158 | 0.0108 | 3.9 | 7.2 | 0.0150 | 0.0107 |
+  | dehb | 0.0156 | 0.0112 | 3.4 | 6.9 | 0.0118 | 0.0112 |
+
+  DEHB was rerun on 8 Dec 2026 (350 runs, locally): its adapter remapped every ask to the nearest unseen row, so a promoted DEHB configuration could land on a different row than the one DEHB had ranked (347 of 350 runs changed). The old runs are in `Data/lcbench/bo/archive_dehb_nearest_remap_p4/` (dehb row 0.0158 / 0.0108, ranks 3.9 / 7.2, informative 0.0150, uninformative 0.0107). The rerun moved other arms' ranks by at most 0.2, changed no gate, and left the conclusions below as they were; `Python/p4_summary.txt` still shows the old DEHB numbers.
 
 - **The groups explain the tie.** Informative: rff_mf_ei beats gp_ei on 14/18 (one-sided p 0.003) and is the best arm (mean rank 1.8). Uninformative: it loses to gp_ei (5/17), and single fidelity is best. Over the 35 datasets, log(regret of rff_mf_ei / rff_l1) correlates with ρ_top at Spearman −0.79. The groups also split the datasets by size (median 66k instances vs 3k).
 - **Multi-fidelity vs single fidelity, same surrogate:** rff_mf_ei beats rff_l1 on 21/35 (p 0.046; informative 17/18, p < 0.001; test error 26/35, p 0.001), the project's first significant multi-fidelity gain at equal cost. But rff_l1 is weaker than gp_ei (12/35, p 0.019), and the GP gains from multi-fidelity in no group (gp_mfkg vs gp_ei 11/35, p 0.011).

@@ -155,6 +155,8 @@ def job_settings(bench, ds_idx, arm, n_samples=None):
     s = dict(bench=bench, arm=arm, ds_idx=ds_idx, budget=BUDGET_TS if ts else BUDGET, levels=levels,
              transform=dict(kind='log', cap='initial loss') if ts else TRANSFORM,
              design=dict(full=N_FULL, low=N_LOW, sf=N_SF, mid3=N_MID3, low3=N_LOW3), seed='1000 * rep + ds_idx')
+    if arm == 'dehb':
+        s['mapping'] = 'one pool row per DEHB config ID'   # since Dec 2026 (harness/replay.dehb)
     if arm.startswith('rff_'):
         s['model'] = dict(BAYES_BO, **({'n_samples': n_samples} if n_samples else {}))
         s['alpha1_power'] = ARM_RFF[arm][1] if arm in ARM_RFF else None
