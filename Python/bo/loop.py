@@ -126,7 +126,7 @@ def bo_select(model, criterion, costs, space, X_T, allowed=None, mode='single', 
                             x_star, x_rec, alpha1_power)
     X_local = np.unique(np.vstack([x_star, x_rec]), axis=0)
     X_pool = build_pool(space, n_screen, rng=rng, X_local=X_local, n_local=n_local, local_sd=local_sd)
-    mo_pool = model.trajectory_moments_grad(X_pool, level=T)
+    mo_pool = model.trajectory_moments(X_pool, level=T)      # values only: the screen needs no gradients
 
     crit, value = np.full(L, -np.inf), np.full(L, np.nan)
     X_best = np.full((L, d), np.nan)

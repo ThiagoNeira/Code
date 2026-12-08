@@ -222,7 +222,7 @@ The live arms are those of stage P: `rff_mf_ei` (MF-RFF, MF-LogEI with α₁), `
 - **`bo_select`, continuous mode**, for one decision:
   1. Computes the incumbent (κ = 1) and the in-sample recommendation.
   2. Builds one pool: Sobol points plus 64 perturbations around each of those two points.
-  3. Computes `trajectory_moments_grad` on the pool once, shared by every level.
+  3. Computes `trajectory_moments` on the pool once (values only, no gradients), shared by every level; the L-BFGS-B runs compute their own gradients.
   4. Optimizes each allowed level.
   5. Picks argmax of `crit` = log value − log C_l (log scale), or value / C_l (linear). Ties go to the lowest level.
 - **Pool mode** (stage P): `bo_select(..., candidates, cand_mask)` scores every allowed (candidate, level) pair exactly and returns the candidate's `index`; the level whose best candidate has the largest log value − log C_l wins (`_select_pool`). `candidate_mask(seen, mode)` gives the pairs worth evaluating: in prefix mode, levels above every observed one. `BayesOptMF(..., candidates=)` tracks `cand_seen`, and `tell(..., index=i)` records candidate i.
