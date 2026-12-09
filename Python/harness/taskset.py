@@ -20,7 +20,9 @@ shuffled with default_rng(SEED), EXCLUDED removed; each is downloaded and screen
 and Data/taskset/tasks.json (the order, every screening result with its reason, the selected tasks,
 their initial and best losses, and the P1-style fidelity groups). `load()` returns seed 0 with NaN,
 inf and values above the initial loss replaced by the initial loss, per split (the protocol's
-objective), plus the seed means for the secondary analysis.
+objective), plus the seed means for the secondary analysis. The initial loss is the median step-0
+loss over the 1000 configurations (`initial_loss`), a constant of the pool, not each run's own
+starting loss.
 
     python -m harness.taskset            # screen and convert (resumable)
 """
@@ -94,7 +96,12 @@ def unit_coords(hp, names):
 
 
 def initial_loss(curves):
-    """The median loss at step 0 over the configurations (seed 0): every run starts there."""
+    """
+    The cap ("initial loss") of a task: the median step-0 loss over all 1000 configurations (seed 0),
+    computed from the whole pool, including configurations an arm never evaluates. Step-0 losses
+    are not equal across configurations (over the 100 P6 tasks the median (max - min) / median is
+    0.41), so runs that start above the median are capped at levels where they have not diverged.
+    """
     return float(np.nanmedian(curves[:, 0]))
 
 

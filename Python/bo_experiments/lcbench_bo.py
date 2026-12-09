@@ -112,7 +112,8 @@ def bench_setup(bench, name):
     """
     (Curves, budget, output transform, HB rungs, extra result fields) of one dataset or task. 'lcbench':
     balanced error, epochs {5, 51}, cap 1. 'taskset' (P6, bo/CLAUDE.md): seed-0 valid1 / test losses
-    capped at the initial loss, curve indices {5, 50} (steps 1,000 and 10,000), cap = the initial loss;
+    capped at the initial loss (the median step-0 valid1 loss over the 1000 configurations, seed 0:
+    taskset.initial_loss), curve indices {5, 50} (steps 1,000 and 10,000), cap = the initial loss;
     the extra fields hold the normalization scale and the seed-mean curves for the secondary analysis.
     """
     from harness.replay import Curves
