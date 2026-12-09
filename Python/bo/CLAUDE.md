@@ -164,11 +164,11 @@ This file covers the multi-fidelity Bayesian optimization (BO) project built on 
 
 ## Live training (stages A–D, next)
 
-The live arms are those of stage P. The two MF-RFF arms are primary and always run together: `rff_ad2` (MF-LogEI with α₁², the P6 winner and the most important arm) and `rff_mf_ei` (MF-LogEI with α₁). The references are `gp_ei` (single fidelity) and BOHB, plus random search and `rff_l1` in the replay of B3.
+The live arms are those of stage P. The two MF-RFF arms are primary and always run together: `rff_ad2` (MF-LogEI with α₁², the P6 winner and the most important arm) and `rff_mf_ei` (MF-LogEI with α₁). The references are `gp_ei` (single fidelity), `gp_mfkg` (multi-fidelity GP), BOHB, `hb2` and `hb4`, plus random search and `rff_l1` in the replay of B3. `rff_mfkg` and DEHB are left out (decided 2026-12-09).
 
 **Stage A: scope and compute (decisions only)**
-- Hardware: the `mfrff_gpu` env (`Python/CLAUDE.md`) runs torch on the laptop's RTX 5070 Ti, and the Unity cluster is available for the long runs. Stage D with 4 arms × 5 replicates × 30 full trainings is 600 full trainings per task, plus stage B's, so pick tasks whose full run takes minutes.
-- One task per family, cheapest first: a GNN (node classification), a CNN (ResNet or WRN on CIFAR), an LLM (a small GPT on a fixed token budget, or LoRA fine-tuning of a small pretrained model).
+- Hardware (decided): the live training runs on Unity GPUs. The `mfrff_gpu` env (`Python/CLAUDE.md`) needs a CUDA build on Unity under `/work`; the GPU partition, the group's GPU limits and the walltime are still to be checked. The laptop's RTX 5070 Ti is for development and timing only. Stage D with 7 arms × 5 replicates × 30 full trainings is about 1050 full trainings per task, plus stage B's, so pick tasks whose full run takes minutes.
+- One task per family, cheapest first: a GNN (node classification), a CNN (ResNet or WRN on CIFAR), an LLM (decided: a small GPT trained from scratch on TinyStories, on a fixed token budget; not LoRA).
 - Search spaces: 4–7 numeric optimizer and regularization hyperparameters, so the cost of a level does not depend on the configuration. `SearchSpace` has no categorical type; categorical hyperparameters are deferred.
 - Candidate fidelities: epoch or token prefixes (free with every full run, as in stage P), short runs with their own compressed schedule, data subsets, model width (a natural test of the non-linear link).
 
@@ -176,18 +176,18 @@ The live arms are those of stage P. The two MF-RFF arms are primary and always r
 - Per task: 100–200 Sobol configurations to the full budget, the metric logged at every evaluation (about 1000 configurations where runs are cheap enough for B3); about 20 of them with 3 seeds, to measure seed noise; short-schedule runs if that fidelity is a candidate. Needs a training script and a logger per task, none of the BO code.
 - **B1, fidelity choice:** P1's statistic, the rank correlation of each candidate fidelity with the final metric among the best configurations; it sets the fidelity and the cost ratio. No model.
 - **B2, surrogate test:** as P2 (`lcbench_surrogate.py`): MF-RFF (linear and non-linear), `SingleTaskMultiFidelityGP` and a target-only `SingleTaskGP`, fitted on many random subsets; accuracy and calibration of the final metric on held-out configurations, especially the best ones. Picks the MF-RFF link.
-- **B3, replayed BO** over the collected configurations with the replay harness (P3), costs per level from the GPU time measured in stage B: arms `rff_ad2`, `rff_mf_ei`, `gp_ei`, BOHB, random search and `rff_l1` (free in replay); many paired replicates; regret against the best configuration in the pool. The pool must be much larger than the budget: realistic for the GNN and maybe the CNN, not the LLM.
+- **B3, replayed BO** over the collected configurations with the replay harness (P3), costs per level from the GPU time measured in stage B: arms `rff_ad2`, `rff_mf_ei`, `gp_ei`, `gp_mfkg`, BOHB, `hb2`, `hb4`, random search and `rff_l1` (free in replay); many paired replicates; regret against the best configuration in the pool. The pool must be much larger than the budget: realistic for the GNN and maybe the CNN, not the LLM.
 - **Gate** (fixed before the run, as in P4): `rff_ad2` or `rff_mf_ei` beats `gp_ei` on final regret, one-sided paired Wilcoxon over the replicates, Holm-corrected over the two tests. If neither passes, fix the fidelity or the criterion before going further.
 
 **Stage C: live code (after B3's gate, before stage D)**
 - A training runner: configuration + level → learning curve and measured GPU time; failures and resuming. Diverged runs already have the output-transform cap, and `save`/`load` exist.
 - Prefix observations in the live loop: `run_bo_loop` already records levels 0..l at the cost of level l in 'prefix' mode, over the continuous search space.
-- The baselines on the live runner: `gp_ei` over the continuous space (a BoTorch GP LogEI loop, `run_gp_loop` in `harness/bo_gp.py`, is at commit 3ccf1ee and can be restored as a starting point) and BOHB proposing configurations directly instead of picking from a pool.
+- The baselines on the live runner: `gp_ei` over the continuous space (a BoTorch GP LogEI loop, `run_gp_loop` in `harness/bo_gp.py`, is at commit 3ccf1ee and can be restored as a starting point); `gp_mfkg` over the continuous space (BoTorch's multi-fidelity knowledge gradient on `SingleTaskMultiFidelityGP`; the existing MFKG is pool-only); BOHB, `hb2` and `hb4` proposing configurations directly instead of picking from a pool.
 - Continuation from checkpoints (freeze–thaw), if B3 shows BOHB gaining from continuing runs.
 - No `ask(pending=...)` needed: one sequential BO loop per GPU, parallel across arms and replicates.
 
 **Stage D: closed-loop live BO (the demonstration)**
-- GNN → CNN → LLM. Arms: `rff_ad2` and `rff_mf_ei` (link chosen in B2), `gp_ei`, BOHB. 3–5 paired replicates (same initial design and seeds).
+- GNN → CNN → LLM. Arms: `rff_ad2` and `rff_mf_ei` (link chosen in B2), `gp_ei`, `gp_mfkg`, BOHB, `hb2`, `hb4`. If the LLM's compute must be cut, cut its replicates or reference arms first, never the two primary arms. 3–5 paired replicates (same initial design and seeds).
 - Outcome: retrain each final in-sample recommendation with 3–5 fresh seeds; report the test metric against GPU-hours at equal compute.
 - Expect demonstrations, not significance: the statistical claims come from stage P and B3.
 
