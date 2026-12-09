@@ -1,7 +1,7 @@
 % bo_setup_slide.tex -- Beamer slides: multi-fidelity BO with the linear MF-RFF model (EI arm),
-% then its test on LCBench, kept separate.
-% Part I (general, L levels): model, priors, acquisition, one BO iteration.
-% Part II (LCBench test): data, replay protocol, baselines.
+% then its tests on LCBench and TaskSet, kept separate.
+% Part I (general, L levels): model, priors, acquisition, one BO iteration. One column per slide.
+% Part II (LCBench) and Part III (TaskSet): data, fidelity check, replay protocol, arms, results.
 % Notation follows docs/RFF_MF/main.tex: levels l = 1..L, target L.
 % Compile twice (frame numbers).
 \documentclass[aspectratio=169,10pt]{beamer}
@@ -9,6 +9,7 @@
 \usepackage{lmodern}
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
+\graphicspath{{../plots/}}   % figures from bo_experiments/lcbench_slide_plots.py (lcbench/, taskset/)
 
 \setbeamertemplate{navigation symbols}{}
 \setbeamertemplate{itemize items}[circle]
@@ -54,7 +55,7 @@
           {General method: $L$ fidelity levels, level $L$ is the target}
 
 % =====================================================================
-\begin{frame}{Linear MF-RFF model ($L$ levels): model, priors, posterior}
+\begin{frame}{Linear MF-RFF model ($L$ levels): model and weight priors}
 \small\tightlists
 \vspace{-4pt}
 \[
@@ -63,30 +64,31 @@
   y_l=f_l(x)+\varepsilon_l,\ \ \varepsilon_l\sim\N(0,\sigma_l^2)
 \]
 \vspace{-10pt}
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.47\textwidth}
 \hd{Structure}
 \begin{itemize}
-  \item $\phi_l\in\mathbb R^{2m_l}$: RFF of a Gaussian ARD kernel ($\eta_l$)
+  \item $\phi_l\in\mathbb R^{2m_l}$: random Fourier features of a Gaussian ARD kernel with bandwidths $\eta_l$
   \item $\psi_l=[\phi_l,\,f_{l-1}]$,\ \ $\gamma_l=(\beta_l,\rho_{l-1})$:\ \ $f_l=\psi_l\T\gamma_l$
-  \item $\Psi_l$: design at $X_l$ ($n_l\times p_l$), $\D_l=(X_l,y_l)$
+  \item $\Psi_l$: design at $X_l$ ($n_l\times p_l$),\ \ $\D_l=(X_l,y_l)$
   \item Inputs need not be nested across levels
 \end{itemize}
 \hd{Weights and noise (conjugate NIG, per level)}
 \begin{itemize}
-  \item $\gamma_l\mid\sigma_l^2\sim\N(0,\sigma_l^2\Sigma_l)$,\ \ $\Sigma_l=\operatorname{diag}(\lambda_l^{-1}I,\ \tau)$
-  \item $\Sigma_1=\lambda_1^{-1}I$;\ \ $\tau=10^5$: nearly flat prior on $\rho_{l-1}$
+  \item $\gamma_l\mid\sigma_l^2\sim\N(0,\sigma_l^2\Sigma_l)$,\ \ $\Sigma_l=\operatorname{diag}(\lambda_l^{-1}I,\ \tau)$,\ \ $\Sigma_1=\lambda_1^{-1}I$
+  \item $\tau=10^5$: nearly flat prior on $\rho_{l-1}$
   \item $\sigma_l^2\sim\IG(a,b)$,\ \ $a=b=10^{-6}$ (vague)
   \item $\lambda_l$: noise-to-signal ratio, $\Var[\phi_l\T\beta_l\mid\sigma_l^2]=\sigma_l^2/\lambda_l$
 \end{itemize}
-\end{column}
-\begin{column}{0.5\textwidth}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Linear MF-RFF model: hyperpriors and conjugate posterior}
+\small\tightlists
 \hd{Hyperpriors}
 \begin{itemize}
-  \item $\ell_{l,j}=(2\eta_{l,j})^{-1/2}\sim\GammaD(3,6)$, $x\in[0,1]^d$
-  \item Mode $1/3$, mean $1/2$ (BoTorch's MF GP prior)
+  \item Length-scales $\ell_{l,j}=(2\eta_{l,j})^{-1/2}\sim\GammaD(3,6)$, inputs $x\in[0,1]^d$
+  \item Mode $1/3$, mean $1/2$: the prior of BoTorch's multi-fidelity GP
   \item $\lambda_l$: no prior, $\log_{10}\lambda_l\in(-8,0)$
-  \item Why: ML at small $n_l$ switches inputs off: overconfident
+  \item Why: with ML at small $n_l$, ARD switches inputs off and the model is overconfident
 \end{itemize}
 \hd{Conjugate posterior (level $l$)}
 \begin{itemize}
@@ -95,38 +97,38 @@
   \item $\gamma_l\mid\sigma_l^2,\D_l,\Gamma_{l-1}\sim\N(\hat\gamma_l,\sigma_l^2K_l^{-1})$,\ \ $\hat\gamma_l=K_l^{-1}\Psi_l\T y_l$
   \item $\sigma_l^2\mid\D_l,\Gamma_{l-1}\sim\IG\big(\tfrac{n_l}2+a,\tfrac{Q_l}2\big)$,\ \ $Q_l=y_l\T M_l^{-1}y_l+2b$
 \end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
-\begin{frame}{Linear MF-RFF model ($L$ levels): tuning and predictive}
+\begin{frame}{Linear MF-RFF model: hyperparameter tuning}
 \small\tightlists
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
 \hd{Tuning: MAP, level by level}
-\vspace{-8pt}
+\vspace{-6pt}
 \[
   (\hat\eta_l,\hat\lambda_l)=\argmin_{\eta,\lambda}\ -\log p(y_l\mid\eta,\lambda)-\sum_j\log p(\ell_{l,j})
 \]
-\vspace{-12pt}
+\vspace{-10pt}
 \begin{itemize}
-  \item Closed-form marginal likelihood; $f_{l-1}$ at its mean
-  \item LHS screen, L-BFGS-B (5 restarts), exact gradients
+  \item Marginal likelihood of the NIG model in closed form
+  \item $f_{l-1}$ plugged in at its posterior mean
+  \item LHS screen, then L-BFGS-B (5 restarts), exact gradients
   \item Prior density in $\ell$, no Jacobian (as GPyTorch)
 \end{itemize}
 \hd{Sizes}
 \begin{itemize}
-  \item $m_l=\max(m(n_l),300)$ frequencies $\Rightarrow$ $p_l>n_l$ (dual form)
+  \item $m_l=\max(m(n_l),300)$ frequencies $\Rightarrow$ $p_l>n_l$ (dual form, $n_l\times n_l$ solves)
   \item $S=500$ trajectories
   \item Everything refit from scratch at each BO iteration
 \end{itemize}
-\end{column}
-\begin{column}{0.47\textwidth}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Linear MF-RFF model: sampling and target predictive}
+\small\tightlists
 \hd{Sequential (cut) inference}
 \begin{itemize}
-  \item Fit levels $1,\dots,L$ in turn; no update downwards
-  \item $S$ draws: $\gamma_1\s$, then $\gamma_l\s\mid f_{l-1}\s$, $s=1,\dots,S$
+  \item Fit levels $1,\dots,L$ in turn; data at level $l$ never update lower levels
+  \item $S$ draws by ancestral sampling: $\gamma_1\s$, then $\gamma_l\s\mid f_{l-1}\s$, $s=1,\dots,S$
   \item Coupled: joint samples of $(f_1,\dots,f_L)$
 \end{itemize}
 \hd{Target predictive}
@@ -134,11 +136,8 @@
   \item Given $s$: $f_L(x)\sim t_\nu\big(\mu\s,\,Q\s h\s/\nu\big)$,\ \ $\nu=n_L+2a$
   \item Leverage $h\s={\psi_L\s}\T(K_L\s)^{-1}\psi_L\s$
   \item Predictive: equal-weight mixture over $s$
-  \item $\Var f_L\approx\frac1S\sum_s c\s h\s+\Var_s\mu\s$,\ \ $c\s=\frac{Q\s}{\nu-2}$
-  \item Own weights $+$ propagated from lower levels
+  \item $\Var f_L\approx\frac1S\sum_s c\s h\s+\Var_s\mu\s$,\ \ $c\s=\frac{Q\s}{\nu-2}$: own weights $+$ propagated from lower levels
 \end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
@@ -146,18 +145,17 @@
 \small\tightlists
 \vspace{-4pt}
 \[
-  (x,l)^\star=\argmax_{x,\ l\le L}\ \Big[\log\EI_L(x)+\log\alpha_1(x,l)+\log\alpha_2(x,l)-\log c_l\Big]
+  (x,l)^\star=\argmax_{x,\ l\le L}\ \Big[\log\EI_L(x)+p\log\alpha_1(x,l)+\log\alpha_2(x,l)-\log c_l\Big],\qquad p\in\{1,2\}
 \]
 \vspace{-8pt}
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.52\textwidth}
 \hd{Target EI under the mixture predictive}
 \begin{itemize}
-  \item $\EI_L(x)=\frac1S\sum_s\mathbb E_s\big[(y^\star-f_L(x))^+\big]$ (minimization)
+  \item $\EI_L(x)=\frac1S\sum_s\mathbb E_s\big[(y^\star-f_L(x))^+\big]$ (minimization), the same for every level $l$
   \item Student-$t$ term, $z=(y^\star-\mu\s)/r\s$:
 \end{itemize}
+\vspace{-4pt}
 \[
-  \EI_s=r\s\Big[z\,T_\nu(z)+\tfrac{\nu+z^2}{\nu-1}\,t_\nu(z)\Big],\quad (r\s)^2=\frac{Q\s h\s}{\nu}
+  \EI_s=r\s\Big[z\,T_\nu(z)+\tfrac{\nu+z^2}{\nu-1}\,t_\nu(z)\Big],\qquad (r\s)^2=\frac{Q\s h\s}{\nu}
 \]
 \vspace{-10pt}
 \begin{itemize}
@@ -168,67 +166,67 @@
   \item $x^{\star\star}=\argmin_{x\in X_L}\ \mu_L(x)+\sigma_L(x)$,\ \ $y^\star=\mu_L(x^{\star\star})$
   \item Never the best observed $y$: robust to noise
 \end{itemize}
-\end{column}
-\begin{column}{0.45\textwidth}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Acquisition: fidelity factors, level choice, maximization}
+\small\tightlists
 \hd{Fidelity factors (from the coupled draws)}
 \begin{itemize}
-  \item $\alpha_1=|\Corr_s(f_L\s(x),f_l\s(x))|$,\ \ $=1$ at $l=L$
-  \item $\alpha_2=1-\bar\sigma_l\big/\sqrt{\Var_s f_l\s(x)+\bar\sigma_l^2}$
-  \item $\alpha_1$: how informative level $l$ is about $f_L$ at $x$
-  \item $\alpha_2$: noise discount; $\bar\sigma_l^2=$ mean $\sigma_l^2$ draw
-  \item $c_l$: cost of one run at level $l$
+  \item $\alpha_1=|\Corr_s(f_L\s(x),f_l\s(x))|$,\ \ $=1$ at $l=L$: local correlation of level $l$ with the target at $x$
+  \item $p=1$: Huang et al.'s augmented EI;\ \ $p=2$: $\alpha_1^2=$ share of $\Var f_L(x)$ explained by level $l$, so a weakly correlated level pays twice
+  \item $\alpha_2=1-\bar\sigma_l\big/\sqrt{\Var_s f_l\s(x)+\bar\sigma_l^2}$: noise discount,\ \ $\bar\sigma_l^2=$ mean $\sigma_l^2$ draw
+  \item $c_l$: cost of a run to level $l$ (Huang's factor $c_L/c_l$)
+\end{itemize}
+\hd{Level choice}
+\begin{itemize}
+  \item Best $x$ per affordable level, then the level with the largest score $-\log c_l$; ties go to the lower level
 \end{itemize}
 \hd{Maximization over $x$}
 \begin{itemize}
-  \item Pool: Sobol $+$ perturbations of $x^{\star\star}$, $x_{\text{rec}}$
-  \item One model pass, shared by all levels
-  \item L-BFGS-B, separated starts, exact gradients
-  \item Integers: snap, rescore neighbours
-  \item Level ties: the lower level wins
+  \item Continuous space: Sobol points $+$ perturbations of $x^{\star\star}$ and $x_{\text{rec}}$, one model pass shared by all levels; L-BFGS-B from separated starts, exact gradients; integers snapped, neighbours rescored
+  \item Finite candidate set (pool mode): every allowed (candidate, level) pair scored exactly, one model pass without gradients
 \end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
 \begin{frame}{One BO iteration}
 \small\tightlists
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.55\textwidth}
 \hd{Steps}
 \begin{enumerate}
-  \item Transform outputs: one shared log over all levels
-  \item Refit MF-RFF: MAP level by level, then $S$ coupled draws
+  \item Transform outputs: one shared log over all levels; diverged runs capped
+  \item Refit MF-RFF from scratch: MAP level by level, then $S$ coupled draws
   \item Incumbent $y^\star=\mu_L(x^{\star\star})$
   \item Affordable levels: $c_l\le$ remaining budget
-  \item Each affordable $l$: maximize $\log\EI_L+\log\alpha_1+\log\alpha_2$ over $x$
+  \item Each affordable $l$: maximize $\log\EI_L+p\log\alpha_1+\log\alpha_2$ over $x$
   \item Pick $(x,l)$ with the largest score $-\log c_l$
-  \item Evaluate $y_l(x)$, pay $c_l$, add to $\D_l$
-  \item Recommend $x_{\text{rec}}=\argmin\mu_L$ over evaluated target points
+  \item Run $x$ to level $l$: record $y_1(x),\dots,y_l(x)$, pay $c_l$
+  \item Recommend $x_{\text{rec}}=\argmin\mu_L$ over the evaluated target points (in-sample)
 \end{enumerate}
-\vspace{4pt}
+\vspace{6pt}
 Regret $=f_L(x_{\text{rec}})-f_L^\star$
-\end{column}
-\begin{column}{0.42\textwidth}
-\hd{Fidelities}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{The BO loop}
+\small\tightlists
+\hd{Fidelities: prefix mode}
 \begin{itemize}
-  \item Each level is a separate run, cost $c_l$
-  \item Noisy, non-nested data at every level
-  \item Low fidelity used only if it pays per unit cost
+  \item One run to level $l$ gives the checkpoints $y_1(x),\dots,y_l(x)$ (e.g.\ epochs) at cost $c_l$
+  \item So designs are nested, $X_L\subset\dots\subset X_1$; the model does not need it
+  \item $L=2$ so far, with a cost ratio of about 10
 \end{itemize}
 \hd{Loop}
 \begin{itemize}
-  \item Initial design at all levels, charged
+  \item Initial design at all levels, charged to the budget
   \item Repeat until no level is affordable
-  \item Failed fit: random point at the cheapest level
-  \item Budget counts evaluation cost only
+  \item Failed fit or selection: random point at the cheapest affordable level
+  \item Budget counts evaluation cost only (fit and acquisition time not charged)
 \end{itemize}
 \hd{Ablation}
 \begin{itemize}
-  \item $L=1$ LogEI: same loop, target data only
+  \item $L=1$ LogEI: the same model and loop, target data only
 \end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
@@ -238,18 +236,14 @@ Regret $=f_L(x_{\text{rec}})-f_L^\star$
 % =====================================================================
 \begin{frame}{LCBench (Zimmer, Lindauer and Hutter, 2021)}
 \small\tightlists
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
 \hd{What it contains}
 \begin{itemize}
-  \item 35 OpenML tabular classification datasets
-  \item 690--581\,012 rows, 4--1636 features, 2--355 classes
-  \item The same 2000 random MLP configs on each
-  \item Auto-PyTorch MLPs, SGD, cosine annealing
-  \item One run (one seed) per config, 51 epochs
-  \item Per epoch: val/test balanced accuracy, time
+  \item 35 OpenML tabular classification datasets: 690--581\,012 rows, 4--1636 features, 2--355 classes
+  \item The same 2000 random Auto-PyTorch MLP configs on each (SGD, cosine annealing)
+  \item One run (one seed) per config, 51 epochs; per epoch: val/test balanced accuracy, time
 \end{itemize}
-\vspace{5pt}
+\hd{Search space}
+\vspace{2pt}
 {\footnotesize
 \begin{tabular}{@{}lll@{}}
 \toprule
@@ -264,119 +258,443 @@ max units & 64--1024 & log, integer\\
 max dropout & 0--1 & linear\\
 \bottomrule
 \end{tabular}\par}
-\end{column}
-\begin{column}{0.47\textwidth}
-\hd{Is epoch 5 a useful fidelity? (P1)}
-\begin{itemize}
-  \item Median Spearman(epoch 5, epoch 51): 0.87
-  \item On the best 10\% of configs: 0.35
-  \item Groups (best-10\% Spearman $\ge0.3$): informative 18, uninformative 17
-  \item Median recorded time for 51 epochs: 126\,s
-\end{itemize}
-\hd{Surrogate test before BO (P2)}
-\begin{itemize}
-  \item Fits on random BO-shaped subsets, scored on held-out configs
-  \item Fixed the settings: linear link, Gamma prior, $m\ge300$
-  \item 90\% coverage 0.88 (MF GP: 0.86)
-  \item Regret ties the MF GP
-\end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
-\begin{frame}{Replay protocol}
+\begin{frame}{LCBench: fidelity check}
 \small\tightlists
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
+\hd{Is epoch 5 a useful fidelity? (no model)}
+\vspace{2pt}
+{\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Epoch & Cost vs full run & Spearman, all configs & Spearman, best 10\% & Overlap of the best 10\%\\
+\midrule
+5 & 0.10 & 0.87 & 0.35 & 57\%\\
+17 & 0.33 & 0.96 & 0.72 & 81\%\\
+\bottomrule
+\end{tabular}\par}
+\vspace{2pt}
+\begin{itemize}
+  \item Medians over the 35 datasets, correlation with the final epoch; at epoch 5 the best-10\% Spearman $\rho_{\text{top}}$ is $\le0.15$ on 13 datasets, $\ge0.5$ on 16
+  \item Levels at epochs 5 and 51; dataset groups by $\rho_{\text{top}}$ at epoch 5: informative ($\ge0.3$, 18) and uninformative (17)
+  \item Median recorded training time: 12\,s for 5 epochs, 126\,s for 51
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Replay protocol: the BO problem}
+\small\tightlists
 \hd{The BO problem}
 \begin{itemize}
   \item $x\in[0,1]^7$: the hyperparameters, scaled
-  \item Objective: val.\ balanced error at epoch 51
-  \item Output transform: log, capped at 1
-  \item Level 1: epoch 5, $c_1=5$;\ \ level 2: epoch 51, $c_2=51$
-  \item Evaluation $=$ table lookup; cost in epochs
-  \item One seed per config: no noise added
+  \item Objective: validation balanced error at epoch 51, one minus the mean recall over the $K$ classes,
+  \[ e(x)=1-\frac{1}{K}\sum_{k=1}^{K}\frac{\#\{i\in\mathcal V_k:\ \hat y_i(x)=k\}}{|\mathcal V_k|},\qquad \mathcal V_k:\ \text{validation points of class } k \]
+  \item Model output $y=\log e(x)$; a diverged run counts as $e=1$ (the cap)
+  \item Level 1: epoch 5, $c_1=5$;\ \ level 2: epoch 51, $c_2=51$ (cost in epochs)
+  \item Evaluation $=$ table lookup; one seed per config, so no noise is added
+  \item MF-RFF arms: pool mode with the settings of Part I ($S=500$, Gamma prior, $m\ge300$)
 \end{itemize}
-\hd{Prefix fidelity}
+\hd{Prefix fidelity, the same for every arm}
 \begin{itemize}
   \item A full run also records epoch 5 (cost 51)
-  \item Promotion from epoch 5 restarts training: cost 51
-  \item No (config, level) pair evaluated twice
+  \item Promotion from epoch 5 restarts training: cost 51 (no continuation from checkpoints)
+  \item No (config, level) pair evaluated twice; BO overhead not charged
 \end{itemize}
-\hd{Pool mode}
-\begin{itemize}
-  \item Candidates: the 2000 configs, levels above each one's highest observed level
-  \item Scored exactly, no gradients: 0.24\,s per pass
-\end{itemize}
-\end{column}
-\begin{column}{0.47\textwidth}
-\hd{Budget and design}
-\begin{itemize}
-  \item Budget: 30 full runs $=1530$ epochs
-  \item Initial design: 8 full $+$ 32 at epoch 5 (568 epochs)
-  \item Target-only arms: 11 full runs
-  \item Initial design charged, shared in a replicate
-\end{itemize}
-\hd{Metrics}
-\begin{itemize}
-  \item Regret $=$ val.\ error of $x_{\text{rec}}$ $-$ best in the pool
-  \item Test error of $x_{\text{rec}}$ also reported
-\end{itemize}
-\hd{Analysis}
-\begin{itemize}
-  \item 35 datasets $\times$ 10 paired replicates
-  \item Regret at half and full budget: median over datasets of the mean over replicates
-  \item Also per group (informative / uninformative)
-  \item Gate: MF-RFF beats GP LogEI, one-sided paired Wilcoxon over datasets (Holm)
-\end{itemize}
-\end{column}
-\end{columns}
 \end{frame}
 
 % =====================================================================
-\begin{frame}{Baselines on LCBench}
+\begin{frame}{Replay protocol: candidates, budget, metrics}
+\small\tightlists
+\hd{Pool mode}
+\begin{itemize}
+  \item Candidates: the 2000 configs, at levels above each one's highest observed level
+  \item Scored exactly, no gradients: 0.24\,s per pass (80\,s with gradients)
+\end{itemize}
+\hd{Budget and initial design}
+\begin{itemize}
+  \item Budget: 30 full runs $=1530$ epochs, initial design included
+  \item MF arms: 8 full $+$ 32 at epoch 5 (568 epochs); target-only arms: 11 full (561), the same first 8
+  \item Shared by every arm of a replicate
+\end{itemize}
+\hd{Metrics}
+\begin{itemize}
+  \item Regret $=$ validation error of the recommendation $x_{\text{rec}}$ $-$ best validation error in the pool
+  \item Per dataset: mean over 10 replicates; across the 35 datasets: median, mean rank, and the number of datasets where one arm has the lower regret
+  \item At half budget (765 epochs) and at the budget, over all datasets and per group
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Arms on LCBench}
 \small\tightlists
 \centering
 {\footnotesize\setlength{\tabcolsep}{5pt}
 \begin{tabular}{@{}lllll@{}}
 \toprule
-Arm & Proposals & Epochs & Initial design & Recommends\\
+Arm & Proposals & Epochs & Initial design & Role\\
 \midrule
-\textbf{MF-RFF MF-LogEI} & linear MF-RFF + MF-LogEI & 5, 51 & 8 full + 32 at 5 & in-sample $\argmin\mu_L$\\
-GP LogEI & BoTorch \texttt{SingleTaskGP} + qLogNEI & 51 & 11 full & in-sample best mean\\
-MF-RFF $L=1$ & MF-RFF, one level + LogEI & 51 & 11 full & in-sample $\argmin\mu_L$\\
-Random search & uniform over unseen configs & 51 & 11 full & best observed\\
-Hyperband-2 & random + successive halving, $\eta=3$ & 5, 51 & none & best observed\\
-Hyperband-4 & random + successive halving, $\eta=3$ & 2, 6, 17, 51 & none & best observed\\
-BOHB & Hyperband + KDE proposals & 2, 6, 17, 51 & none & best observed\\
-DEHB & Hyperband + differential evolution & 2, 6, 17, 51 & none & best observed\\
+\textbf{MF-RFF MF-LogEI ($\alpha_1$)} & MF-RFF + MF-LogEI, $p=1$ & 5, 51 & 8 full + 32 at 5 & proposed\\
+\textbf{MF-RFF MF-LogEI ($\alpha_1^2$)} & MF-RFF + MF-LogEI, $p=2$ & 5, 51 & 8 full + 32 at 5 & proposed\\
+MF-RFF $L=1$ & MF-RFF, target only + LogEI & 51 & 11 full & value of epoch 5\\
+GP LogEI & BoTorch \texttt{SingleTaskGP} + qLogNEI & 51 & 11 full & GP reference\\
+BOHB & Hyperband + KDE proposals & 2, 6, 17, 51 & none & model-free\\
+DEHB & Hyperband + differential evolution & 2, 6, 17, 51 & none & model-free\\
+Hyperband-4 & random + successive halving, $\eta=3$ & 2, 6, 17, 51 & none & model-free\\
+Hyperband-2 & random + successive halving, $\eta=3$ & 5, 51 & none & model-free\\
+Random search & uniform over unseen configs & 51 & 11 full & sanity floor\\
 \bottomrule
 \end{tabular}\par}
-\vspace{6pt}
-
 \raggedright
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.5\textwidth}
 \hd{Common rules}
 \begin{itemize}
-  \item Same 2000-config pool and 1530-epoch budget
-  \item Same prefix-fidelity accounting for every arm
-  \item BOHB: hpbandster's KDE, reimplemented
-  \item DEHB: the \texttt{dehb} package
-  \item BOHB, DEHB: nearest unseen pool config
+  \item Same 2000-config pool, 1530-epoch budget and prefix-fidelity accounting for every arm
+  \item Model arms recommend in-sample (best predicted target among evaluated configs); the others the best observed target
+  \item BOHB: hpbandster's KDE generator, reimplemented with its defaults;\ \ DEHB: the \texttt{dehb} package
+  \item BOHB, DEHB: each proposal goes to the nearest pool config not yet seen at that rung
 \end{itemize}
-\end{column}
-\begin{column}{0.47\textwidth}
-\hd{What each comparison tests}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Results: regret by arm (35 datasets $\times$ 10 replicates)}
+\small\tightlists
+\centering
+{\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{All 35 datasets} & \multicolumn{2}{c}{At the budget} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Arm & Half budget & Budget & Informative (18) & Uninformative (17) & Mean rank\\
+\midrule
+\textbf{MF-RFF MF-LogEI ($\alpha_1^2$)} & 0.0164 & \textbf{0.0028} & 0.0013 & 0.0074 & \textbf{3.06}\\
+\textbf{MF-RFF MF-LogEI ($\alpha_1$)} & 0.0233 & 0.0033 & \textbf{0.0012} & 0.0074 & 3.61\\
+GP LogEI & 0.0165 & 0.0045 & 0.0017 & 0.0067 & 3.11\\
+MF-RFF $L=1$ & 0.0208 & 0.0064 & 0.0065 & \textbf{0.0064} & 3.70\\
+BOHB & \textbf{0.0136} & 0.0073 & 0.0057 & 0.0116 & 4.26\\
+Hyperband-4 & 0.0208 & 0.0107 & 0.0135 & 0.0106 & 5.79\\
+DEHB & 0.0156 & 0.0112 & 0.0118 & 0.0112 & 6.31\\
+Random search & 0.0242 & 0.0162 & 0.0224 & 0.0141 & 7.91\\
+Hyperband-2 & 0.0249 & 0.0172 & 0.0247 & 0.0131 & 7.24\\
+\bottomrule
+\end{tabular}\par}
+\raggedright
 \begin{itemize}
-  \item GP LogEI: MF vs single fidelity (the gate)
-  \item MF-RFF $L=1$: value of epoch 5
-  \item Hyperband, BOHB, DEHB: standard MF HPO
-  \item Random search: sanity floor
+  \item Regret: median over datasets of the mean over 10 replicates; mean rank among the 9 arms at the budget, over the 35 datasets (1 = best)
+  \item Mean rank by group: informative, $\alpha_1$ 1.97 and $\alpha_1^2$ 2.08 (GP LogEI 3.22); uninformative, GP LogEI 3.00 and MF-RFF $L=1$ 3.03 ($\alpha_1^2$ 4.09, $\alpha_1$ 5.35)
 \end{itemize}
-\end{column}
-\end{columns}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Regret over the budget: informative fidelity (18 datasets)}
+\small\tightlists
+\centering
+\includegraphics[height=6cm]{lcbench/regret_vs_cost_informative}\par
+\raggedright
+\begin{itemize}
+  \item Median over datasets of the mean regret over 10 replicates; MF arms start after their initial design, BOHB at its first full run
+  \item BOHB leads until about 800 epochs; then both MF-LogEI arms go below GP LogEI and end lowest (0.0013, 0.0012 vs 0.0017)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Regret over the budget: uninformative fidelity (17 datasets)}
+\small\tightlists
+\centering
+\includegraphics[height=6cm]{lcbench/regret_vs_cost_uninformative}\par
+\raggedright
+\begin{itemize}
+  \item Median over datasets of the mean regret over 10 replicates
+  \item The four model arms end together (0.0064--0.0074); BOHB stalls at 0.0116
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{MF-RFF arms against the other arms}
+\small\tightlists
+\hd{Datasets where the MF-RFF arm has the lower regret at the budget (mean over 10 replicates)}
+\vspace{2pt}
+\centering
+{\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{3}{c}{MF-RFF MF-LogEI ($\alpha_1$)} & \multicolumn{3}{c}{MF-RFF MF-LogEI ($\alpha_1^2$)}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+vs & All (35) & Inf.\ (18) & Uninf.\ (17) & All (35) & Inf.\ (18) & Uninf.\ (17)\\
+\midrule
+GP LogEI & 19 & 14 & 5 & 20 & 14 & 6\\
+MF-RFF $L=1$ & 21 & 17 & 4 & 25 & 17 & 8\\
+BOHB & 23 & 15 & 8 & 25 & 15 & 10\\
+DEHB & 27 & 17 & 10 & 29 & 17 & 12\\
+Hyperband-4 & 28 & 18 & 10 & 28 & 18 & 10\\
+Hyperband-2 & 27 & 18 & 9 & 29 & 18 & 11\\
+Random search & 29 & 17 & 12 & 30 & 17 & 13\\
+\bottomrule
+\end{tabular}\par}
+\raggedright
+\begin{itemize}
+  \item $\alpha_1^2$ vs $\alpha_1$: lower on 20/35 at the budget (informative 7/18 with 3 ties, uninformative 13/17), 28/35 at half budget
+  \item At half budget the model-free arms are ahead: lower than BOHB on 7/35 ($\alpha_1$) and 12/35 ($\alpha_1^2$); the MF arms have spent 568 epochs on the initial design
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Where the multi-fidelity gain comes from}
+\small\tightlists
+\hd{By dataset group}
+\begin{itemize}
+  \item Informative (18): the two MF-LogEI arms have the lowest median regret (0.0012, 0.0013) and are lower than GP LogEI on 14/18
+  \item Uninformative (17): the single-fidelity arms are lowest (MF-RFF $L=1$ 0.0064, GP LogEI 0.0067; MF arms 0.0074). The groups also differ in size (median 66k vs 3k rows)
+\end{itemize}
+\hd{Same surrogate, multi- vs single fidelity}
+\begin{itemize}
+  \item Against MF-RFF $L=1$: $\alpha_1$ lower on 21/35, $\alpha_1^2$ on 25/35; both on 17/18 informative datasets
+  \item The gain grows with the fidelity: Spearman of $\log$(regret ratio) with $\rho_{\text{top}}$: $-0.79$ ($\alpha_1$), $-0.78$ ($\alpha_1^2$)
+  \item Target only, MF-RFF is weaker than the GP: lower than GP LogEI on 12/35
+\end{itemize}
+\hd{Level choice of the $\alpha_1$ arm}
+\begin{itemize}
+  \item Epoch-5 share 0.71--0.96 per dataset, little related to $\rho_{\text{top}}$ (Spearman $+0.15$); about 19 full runs, initial design included (target-only arms: 30)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{The gain per dataset tracks the fidelity}
+\small\tightlists
+\centering
+\includegraphics[height=5.5cm]{lcbench/gain_vs_fidelity}\par
+\raggedright
+\begin{itemize}
+  \item One point per dataset: final regret of the MF arm over the reference, each a mean over 10 replicates ($+10^{-4}$ on both: some means are 0)
+  \item Over the same surrogate at $L=1$, the gain grows with $\rho_{\text{top}}$; over GP LogEI it appears only where epoch 5 is informative
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{The level choice per dataset}
+\small\tightlists
+\centering
+\includegraphics[height=5.5cm]{lcbench/level_share}\par
+\raggedright
+\begin{itemize}
+  \item Share of decisions at epoch 5 after the initial design, mean over 10 replicates; grey lines join the two arms on one dataset
+  \item $\alpha_1^2$ chooses epoch 5 less often on all 35 datasets, more so where $\rho_{\text{top}}$ is low (median drop 0.13 uninformative, 0.07 informative)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Summary of the LCBench results}
+\small\tightlists
+\begin{itemize}
+  \item Over all 35 datasets, the $\alpha_1^2$ arm has the lowest median regret at the budget (0.0028; $\alpha_1$ 0.0033, GP LogEI 0.0045) and the best mean rank (3.06; GP LogEI 3.11, $\alpha_1$ 3.61)
+  \item Its median regret stays below GP LogEI's from about 1040 epochs ($\alpha_1$: about 1350)
+  \item Informative fidelity: both MF-LogEI arms are best, ahead of GP LogEI on 14/18 datasets and of MF-RFF $L=1$ on 17/18
+  \item Uninformative fidelity: the single-fidelity arms are best; $\alpha_1^2$ ranks closer to them than $\alpha_1$ (mean rank 4.09 vs 5.35; lower than $\alpha_1$ on 13/17)
+  \item Against the model-free arms at the budget, the MF-RFF arms have the lower regret on 23--30 of the 35 datasets; at half budget BOHB and DEHB are ahead
+  \item The groups use all 2000 full curves, which a real HPO run never has: the method must detect an informative fidelity itself, and $\alpha_1^2$ does so only in part
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\partslide{Part III: test on TaskSet}
+          {Replayed hyperparameter optimization on stored learning curves, $L=2$}
+
+% =====================================================================
+\begin{frame}{TaskSet (Metz et al., 2020)}
+\small\tightlists
+\hd{What it contains}
+\begin{itemize}
+  \item 100 tasks from 6 families: char RNN language model 27, RNN text classification 17, word RNN language model 16, MLP 16, conv + FC 12, conv + pooling 12
+  \item The same 1000 Adam8p configs on each task, trained for 10,000 steps with 5 seeds; valid and test losses every 200 steps (51 points)
+  \item The first 100 eligible tasks in a fixed random order (122 screened): at least 5\% of the configs end below $0.9\times$ the initial loss
+\end{itemize}
+\hd{Search space (the 1000 configs span these ranges; all on a log scale)}
+\vspace{2pt}
+{\footnotesize
+\begin{tabular}{@{}ll@{\qquad}ll@{}}
+\toprule
+Hyperparameter & Range & Hyperparameter & Range\\
+\midrule
+learning rate & $10^{-8}$--$10$ & L1 penalty & $10^{-8}$--$10$\\
+$1-\beta_1$ & $10^{-4}$--$1$ & L2 penalty & $10^{-8}$--$10$\\
+$1-\beta_2$ & $10^{-6}$--$1$ & linear decay & $10^{-7}$--$10^{-4}$\\
+$\epsilon$ & $10^{-10}$--$10^{3}$ & exponential decay & $10^{-6}$--$10^{-3}$\\
+\bottomrule
+\end{tabular}\par}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet: fidelity check}
+\small\tightlists
+\hd{Is step 1,000 a useful fidelity? (no model)}
+\vspace{2pt}
+{\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Step & Cost vs full run & Spearman, all configs & Spearman, best 10\% & Overlap of the best 10\%\\
+\midrule
+1,000 & 0.10 & 0.87 & 0.63 & 77\%\\
+3,400 & 0.34 & 0.94 & 0.81 & 88\%\\
+\bottomrule
+\end{tabular}\par}
+\vspace{2pt}
+\begin{itemize}
+  \item Medians over the 100 tasks (seed 0), correlation with step 10,000; at step 1,000 $\rho_{\text{top}}$ is $\le0.15$ on 14 tasks, $\ge0.5$ on 64
+  \item Levels at steps 1,000 and 10,000; task groups by $\rho_{\text{top}}$ at step 1,000: informative ($\ge0.3$, 80) and uninformative (20)
+  \item All language-model and conv + pooling tasks are informative; the uninformative ones are 8 RNN text classification, 7 MLP and 5 conv + FC tasks
+  \item A more informative low fidelity than on LCBench (best-10\% Spearman 0.63 vs 0.35; 80\% vs 51\% of the problems informative)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Replay protocol on TaskSet}
+\small\tightlists
+\hd{The BO problem}
+\begin{itemize}
+  \item $x\in[0,1]^8$: $\log_{10}$ of the 8 hyperparameters ($1-\beta$ for the betas), scaled over the 1000 configs
+  \item Objective: valid loss at step 10,000, seed 0; NaN, inf and losses above the initial loss (median step-0 loss over the pool) set to it; model output $y=\log(\text{loss})$
+  \item Level 1: step 1,000, $c_1=5$;\ \ level 2: step 10,000, $c_2=50$ (cost in units of 200 steps)
+\end{itemize}
+\hd{Budget and metrics}
+\begin{itemize}
+  \item Budget: 30 full runs $=$ 300k steps; MF arms: 8 full $+$ 32 at step 1,000 (112k steps); target-only arms: 11 full (110k)
+  \item Log regret $=\log(\text{valid loss of }x_{\text{rec}})-\log(\text{best in the pool})$: losses differ by orders of magnitude across tasks; 0.016 means 1.6\% above the best loss
+  \item Arms: the two MF-RFF arms, MF-RFF $L=1$, GP LogEI, BOHB, random search
+  \item Otherwise as on LCBench: pool mode, prefix fidelity, 10 replicates, medians, mean ranks and counts over tasks
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Results: log regret by arm (100 tasks $\times$ 10 replicates)}
+\small\tightlists
+\centering
+{\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{All 100 tasks} & \multicolumn{2}{c}{At the budget} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Arm & Half budget & Budget & Informative (80) & Uninformative (20) & Mean rank\\
+\midrule
+\textbf{MF-RFF MF-LogEI ($\alpha_1^2$)} & 0.104 & 0.016 & 0.012 & 0.050 & \textbf{1.90}\\
+\textbf{MF-RFF MF-LogEI ($\alpha_1$)} & 0.173 & \textbf{0.015} & \textbf{0.011} & 0.048 & 2.27\\
+BOHB & \textbf{0.073} & 0.034 & 0.031 & \textbf{0.044} & 3.08\\
+GP LogEI & 0.162 & 0.046 & 0.045 & 0.054 & 4.03\\
+MF-RFF $L=1$ & 0.164 & 0.049 & 0.049 & 0.052 & 3.97\\
+Random search & 0.218 & 0.132 & 0.140 & 0.068 & 5.75\\
+\bottomrule
+\end{tabular}\par}
+\raggedright
+\begin{itemize}
+  \item Log regret: median over tasks of the mean over 10 replicates; mean rank among the 6 arms at the budget, over the 100 tasks (1 = best)
+  \item Mean rank by group: informative, $\alpha_1^2$ 1.77 and $\alpha_1$ 1.90 (BOHB 3.16); uninformative, $\alpha_1^2$ 2.40 and BOHB 2.75 (MF-RFF $L=1$ 3.20, $\alpha_1$ 3.75, GP LogEI 3.95)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet regret over the budget: informative fidelity (80 tasks)}
+\small\tightlists
+\centering
+\includegraphics[height=6cm]{taskset/regret_vs_cost_informative}\par
+\raggedright
+\begin{itemize}
+  \item Median over tasks of the mean log regret over 10 replicates; MF arms start after their initial design, BOHB at its first full run
+  \item BOHB leads until about 155k steps; then both MF-LogEI arms go below it and end lowest (0.012, 0.011); GP LogEI and MF-RFF $L=1$ end at 0.045--0.049
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet regret over the budget: uninformative fidelity (20 tasks)}
+\small\tightlists
+\centering
+\includegraphics[height=6cm]{taskset/regret_vs_cost_uninformative}\par
+\raggedright
+\begin{itemize}
+  \item Median over tasks of the mean log regret over 10 replicates
+  \item BOHB is lowest over the whole budget (0.044 at the end); the four model arms end between 0.048 and 0.054
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet: MF-RFF arms against the other arms}
+\small\tightlists
+\hd{Tasks where the MF-RFF arm has the lower log regret at the budget (mean over 10 replicates)}
+\vspace{2pt}
+\centering
+{\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{3}{c}{MF-RFF MF-LogEI ($\alpha_1$)} & \multicolumn{3}{c}{MF-RFF MF-LogEI ($\alpha_1^2$)}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+vs & All (100) & Inf.\ (80) & Uninf.\ (20) & All (100) & Inf.\ (80) & Uninf.\ (20)\\
+\midrule
+GP LogEI & 82 & 72 & 10 & 92 & 77 & 15\\
+MF-RFF $L=1$ & 82 & 72 & 10 & 88 & 74 & 14\\
+BOHB & 71 & 64 & 7 & 77 & 67 & 10\\
+Random search & 94 & 80 & 14 & 97 & 80 & 17\\
+\bottomrule
+\end{tabular}\par}
+\raggedright
+\begin{itemize}
+  \item $\alpha_1^2$ vs $\alpha_1$: lower on 52/100 at the budget (informative 36/80 with 8 ties, uninformative 16/20), 82/100 at half budget
+  \item At half budget BOHB is ahead: lower than BOHB on 14/100 ($\alpha_1$) and 32/100 ($\alpha_1^2$)
+  \item Median log regret over all tasks below GP LogEI's from about 131k steps ($\alpha_1^2$) and 152k ($\alpha_1$); below BOHB's from about 162k and 207k
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet: where the multi-fidelity gain comes from}
+\small\tightlists
+\hd{By task group}
+\begin{itemize}
+  \item Informative (80): the two MF-LogEI arms have the lowest median log regret (0.011, 0.012) and are lower than GP LogEI on 72/80 ($\alpha_1$) and 77/80 ($\alpha_1^2$)
+  \item Uninformative (20): BOHB is lowest (0.044; MF arms 0.048--0.050, single-fidelity arms 0.052--0.054); $\alpha_1^2$ is lower than GP LogEI on 15/20
+\end{itemize}
+\hd{Same surrogate, multi- vs single fidelity}
+\begin{itemize}
+  \item Against MF-RFF $L=1$: $\alpha_1$ lower on 82/100, $\alpha_1^2$ on 88/100
+  \item The gain grows with the fidelity: Spearman of $\log$(regret ratio) with $\rho_{\text{top}}$: $-0.64$ ($\alpha_1$), $-0.62$ ($\alpha_1^2$)
+  \item Target only, MF-RFF and the GP are close: MF-RFF $L=1$ lower than GP LogEI on 48/100
+\end{itemize}
+\hd{Level choice of the $\alpha_1$ arm}
+\begin{itemize}
+  \item Step-1,000 share 0.88 (informative) vs 0.92 (uninformative): higher where the fidelity is weaker (Spearman with $\rho_{\text{top}}$ $-0.38$); 10.7 vs 8.3 full runs after the initial design
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet: the gain per task tracks the fidelity}
+\small\tightlists
+\centering
+\includegraphics[height=5.5cm]{taskset/gain_vs_fidelity}\par
+\raggedright
+\begin{itemize}
+  \item One point per task: final log regret of the MF arm over the reference, each a mean over 10 replicates ($+10^{-4}$ on both: some means are 0)
+  \item Most informative tasks lie below 0 against both references; near and below $\rho_{\text{top}}=0.3$ the ratios scatter around 0
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{TaskSet: the level choice per task}
+\small\tightlists
+\centering
+\includegraphics[height=5.5cm]{taskset/level_share}\par
+\raggedright
+\begin{itemize}
+  \item Share of decisions at step 1,000 after the initial design, mean over 10 replicates; grey lines join the two arms on one task
+  \item $\alpha_1^2$ chooses step 1,000 less often on all 100 tasks, more so where $\rho_{\text{top}}$ is low (median drop 0.056 uninformative, 0.039 informative); its share no longer follows $\rho_{\text{top}}$ (0.84 vs 0.85), and it trains 11.1 configs fully on uninformative tasks ($\alpha_1$: 8.3)
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Summary of the TaskSet results}
+\small\tightlists
+\begin{itemize}
+  \item The $\alpha_1^2$ arm has the best mean rank (1.90; $\alpha_1$ 2.27, BOHB 3.08, GP LogEI 4.03); median log regret at the budget 0.016 ($\alpha_1$ 0.015) against 0.034 for BOHB and 0.046 for GP LogEI
+  \item It has the lower log regret than GP LogEI on 92/100 tasks ($\alpha_1$: 82/100) and than MF-RFF $L=1$ on 88/100
+  \item BOHB, with no initial design, leads until about 160k of the 300k steps
+  \item Informative fidelity (80 tasks): both MF-LogEI arms are best, ahead of GP LogEI on 72--77 tasks
+  \item Uninformative fidelity (20 tasks): BOHB has the lowest median; $\alpha_1^2$ ranks first by mean rank and beats $\alpha_1$ on 16/20
+  \item Compared with LCBench, the low fidelity is more informative and the margins are larger: against GP LogEI, 92/100 tasks vs 20/35 datasets for $\alpha_1^2$
+\end{itemize}
 \end{frame}
 
 \end{document}
